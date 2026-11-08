@@ -9,6 +9,7 @@ caller-owned usage receipts of attempts (and probe replies) the loop never recei
 
 import contextlib
 import logging
+import math
 import time
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ from agent.stream_diag import api_timing_owned_start
 from agent.stream_max_lifetime import StreamLifetime, StreamLifetimeExceeded, resolve_stream_max_lifetime
 from agent.usage_pricing import has_chat_usage_counts
 from hermes_constants import PARTIAL_STREAM_STUB_ID
+from agent.stream_wire_activity import KEEPALIVE_PATIENCE_FACTOR, chat_chunk_has_progress, watch_raw_bytes
 logger = logging.getLogger(__name__)
 
 # Kills of one dispatched attempt whose worker never unwinds before the monitor gives up on it.
@@ -164,6 +166,51 @@ class StreamingWaitMonitor:
     def _has_held_receipt(self) -> bool:
         with self._receipt_lock:
             return any(i not in self._booked_attempts for i in self._owned_receipts)
+
+    _last_wire_ts = 0.0  # last raw bytes on the wire, SSE comment keepalives included (#151280)
+
+    def _watch_wire(self, raw_stream) -> None:
+        """Count this attempt's raw bytes (SSE keepalive comments too) as transport liveness;
+        a superseded attempt's late bytes never stretch a newer attempt's patience."""
+        with self.stream_attempt_lock:
+            attempt = int(self.stream_attempt_state["current"])
+
+        def _note_wire_bytes() -> None:
+            if self._stream_attempt_is_active(attempt):
+                self._stamp(keepalive=True)
+        watch_raw_bytes(raw_stream, _note_wire_bytes)
+
+    @staticmethod
+    def _chat_keepalive(chunk) -> bool:
+        """Empty ``choices`` / role-only chat chunk: transport liveness, not output."""
+        return not chat_chunk_has_progress(chunk)
+
+    def _stamp(self, keepalive: bool = False) -> float:
+        """Output resets the stale clock; a keepalive (or raw bytes) only proves the transport
+        is alive, which stretches the stale limit by a bounded factor (``_stale_limit``)."""
+        now = time.time()
+        if keepalive:
+            self._last_wire_ts = now
+        else:
+            self.last_chunk_time["t"] = now
+        return now
+
+    def _stale_limit(self) -> float:
+        """Silence allowed since the last real chunk. Bytes still arriving (keepalive comments
+        from a proxy in front of a thinking model) stretch it by a bounded factor: a stream
+        that only ever pings is still cut, just later; a dead transport keeps the base limit."""
+        stale = self._stream_stale_timeout
+        if stale is None or not math.isfinite(stale) or time.time() - self._last_wire_ts >= stale:
+            return stale
+        return stale * KEEPALIVE_PATIENCE_FACTOR
+
+    def _log_stale_kill(self, elapsed: float, est_ctx: int) -> None:
+        limit = self._stale_limit()
+        reason = ("no chunks received" if limit == self._stream_stale_timeout
+                  else f"keepalives received, no output (last bytes {time.time() - self._last_wire_ts:.0f}s ago)")
+        logging.getLogger("agent.chat_completion_helpers").warning(
+            "Stream stale for %.0fs (threshold %.0fs) — %s. model=%s context=~%s tokens. Killing connection.",
+            elapsed, limit, reason, self.api_kwargs.get("model", "unknown"), f"{est_ctx:,}")
 
     def _claims_liveness(self) -> bool:
         since = self._liveness_withheld_at
@@ -423,7 +470,7 @@ class StreamingWaitMonitor:
         if waiting_secs >= 60.0:
             # No chunks for 60s+: say WHAT the wait is and WHEN recovery kicks in —
             # once per silence, not every heartbeat (#92550).
-            stale = self._stream_stale_timeout
+            stale = self._stale_limit()
             watchdog = ("stream stale", stale - waiting_secs) if stale is not None and stale != float("inf") else None
             diag = getattr(getattr(self, "clients", None), "diag", None)
             phase = "post_chunk" if isinstance(diag, dict) and diag.get("first_chunk_at") else "first_chunk"
@@ -526,7 +573,7 @@ class StreamingWaitMonitor:
                 self._mon.last_heartbeat = _hb_now
                 self._heartbeat(int(_hb_now - self.last_chunk_time["t"]))
             _stale_elapsed = time.time() - self.last_chunk_time["t"]
-            if _stale_elapsed > self._stream_stale_timeout:
+            if _stale_elapsed > self._stale_limit():
                 self._mon.wait_notice_started_ts = None  # Reconnect status has its own owner.
                 self._mon.wait_notice.reset()
                 self._kill_stale_stream(_stale_elapsed)
@@ -609,10 +656,7 @@ class StreamingWaitMonitor:
         still be unwinding SSL BIOs (FD-recycle corruption); the OpenAI primary
         is replaced lazily."""
         _est_ctx = _cch().estimate_request_context_tokens(self.api_kwargs)
-        logger.warning(
-            "Stream stale for %.0fs (threshold %.0fs) — no chunks received. model=%s context=~%s tokens. Killing connection.",
-            elapsed, self._stream_stale_timeout, self.api_kwargs.get("model", "unknown"), f"{_est_ctx:,}",
-        )
+        self._log_stale_kill(elapsed, _est_ctx)
         self.agent._buffer_diagnostic_status(
             f"⚠️ No response from provider for {int(elapsed)}s (model: {self.api_kwargs.get('model', 'unknown')}, "
             f"context: ~{_est_ctx:,} tokens). Reconnecting...")
