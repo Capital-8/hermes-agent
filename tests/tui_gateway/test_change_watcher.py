@@ -9,8 +9,10 @@ and the pet signature only moves for a *renderable* pet.
 
 import os
 import sqlite3
+import sys
 import time
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
@@ -561,6 +563,23 @@ def test_no_outbox_dir_never_fires_pending(watcher_home):
     server._broadcast_watched_changes(now=10.0)
 
     assert not [e for e in events if e[0] == "bot_relay.outbox.pending"]
+
+
+def test_served_sibling_seat_outbox_fires_pending(watcher_home, monkeypatch):
+    """#146035: each served profile owns its mailbox, and the Desktop drains only signaled routes, so mail in a
+    sibling's outbox must signal. A multiplexed gateway knows its profiles from startup, before any RPC names one."""
+    home, events = watcher_home
+    seat = home / "profiles" / "sister"
+    outbox = seat / "bot_relay" / "outbox"
+    outbox.mkdir(parents=True)
+    runner = SimpleNamespace(_served_profile_homes={"sister": seat})
+    monkeypatch.setitem(sys.modules, "gateway.run_api", SimpleNamespace(_ACTIVE_RUNNER=runner))
+    server._broadcast_watched_changes(now=0.0)
+
+    (outbox / ("e" * 32 + ".json")).write_text('{"id": "' + "e" * 32 + '"}')
+    server._broadcast_watched_changes(now=10.0)
+
+    assert ("bot_relay.outbox.pending", {}) in events
 
 
 def test_broken_probe_never_kills_the_pass(watcher_home, monkeypatch):

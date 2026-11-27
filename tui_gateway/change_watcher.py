@@ -287,14 +287,18 @@ def _deliver_skin(home: Path, payload: dict, transports: tuple[dict[str, list], 
         _write_skin_frame(host_scoped, _skin_payload_for_profile(payload, profile))
 
 
+def _runner_served_homes() -> list[Path]:
+    """The gateway runner's served profile homes, which a multiplexed gateway knows from startup."""
+    runner = getattr(sys.modules.get("gateway.run_api"), "_ACTIVE_RUNNER", None)
+    return list(map(Path, dict(getattr(runner, "_served_profile_homes", None) or {}).values()))
+
+
 def _served_skin_roots() -> list[Path]:
     """Every home this process serves, launch home first: the gateway runner's served profiles (a
     multiplexed gateway knows them from startup, before any RPC names one) and the homes a legacy RPC
     reached (``_served_profile_homes`` fills lazily, in ``_profile_home``). Paths only, deduplicated by
     cached resolution: the watcher calls this every tick, and a profile name costs a ``Path.resolve()``."""
-    runner = getattr(sys.modules.get("gateway.run_api"), "_ACTIVE_RUNNER", None)
-    candidates = [_launch_home(), *dict(getattr(runner, "_served_profile_homes", None) or {}).values(),
-                  *list(_served_profile_homes)]
+    candidates = [_launch_home(), *_runner_served_homes(), *list(_served_profile_homes)]
     roots: list[Path] = []
     seen: set[Path] = set()
     for root in map(Path, candidates):
@@ -814,15 +818,20 @@ def _bot_relay_outbox_sig():
     Envelopes are written by the AGENT process (``message_agent`` → ``bots.relay.enqueue_envelope``) —
     a different process that never touches this gateway's transports — so the files are the only shared
     signal, exactly like the pairing store. See #92760, #93091.
+
+    Each profile owns its mailbox (``session_bot.relay_operation`` drains that profile's home), so every
+    home this gateway serves is watched. The Desktop drains only signaled routes: an unwatched mailbox is
+    never claimed, and its mail never even expires (#146035).
     """
     global _bot_relay_outbox_seen
     # Local on purpose: bots.relay pulls ~55 modules (~24 ms) that importing change_watcher does not
     # load today; after the first poll this is a sys.modules lookup.
     from bots.relay import OUTBOX_DIR, relay_root
-    with contextlib.suppress(OSError):
-        for entry in (relay_root(_watcher_home()) / OUTBOX_DIR).iterdir():
-            if entry.name.endswith(".json"):
-                _bot_relay_outbox_seen = max(_bot_relay_outbox_seen, _watcher_mtime_ns(entry) or 0)
+    for home in {_watcher_home(), *_runner_served_homes()}:
+        with contextlib.suppress(OSError):  # per home: one absent mailbox must not hide another's mail
+            for entry in (relay_root(home) / OUTBOX_DIR).iterdir():
+                if entry.name.endswith(".json"):
+                    _bot_relay_outbox_seen = max(_bot_relay_outbox_seen, _watcher_mtime_ns(entry) or 0)
     return _bot_relay_outbox_seen or None
 
 
