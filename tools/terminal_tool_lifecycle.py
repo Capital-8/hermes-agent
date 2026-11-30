@@ -208,7 +208,7 @@ def _suspends_when_idle(env: Any, key: str) -> bool:
 
 
 def _is_sandbox_key(key: str) -> bool:
-    """A hosted agent's sandbox key (``tools.environments.sandbox_scope.SandboxIdentity.key``)."""
+    """A hosted agent's sandbox key (``terminal_backends.hosted_scope.SandboxIdentity.key``)."""
     return str(key or "").startswith("sandbox:")
 
 
@@ -219,7 +219,7 @@ def _is_workspace_key(key: str) -> bool:
 
 def get_active_env(task_id: str):
     """Return the active BaseEnvironment for *task_id*, or None."""
-    from tools.environments.sandbox_scope import admit_env, hosted_scope
+    from terminal_backends.hosted_scope import admit_env, hosted_scope
     from tools.terminal_tool import _active_environments, _env_lock, _resolve_container_task_id
     lookup = _resolve_container_task_id(task_id)
     with _env_lock:
@@ -311,7 +311,7 @@ def is_persistent_env(task_id: str) -> bool:
 
 def cleanup_all_environments():
     """Clean up ALL active environments (process exit). Use with caution."""
-    from tools.environments.base import kill_live_foreground_processes
+    from terminal_backends.environment import kill_live_foreground_processes
     from tools.terminal_tool import _active_environments
     # A command still running when the host exits would outlive it in its own process group.
     kill_live_foreground_processes()
@@ -341,7 +341,7 @@ def cleanup_vm(task_id: str, *, force_remove: bool = False):
     directly, so persist-mode idle envs are likewise no-op'd; only the orphan
     reaper at next startup reclaims them.
     """
-    from tools.environments.sandbox_scope import current_sandbox_key
+    from terminal_backends.hosted_scope import current_sandbox_key
     if sandbox := current_sandbox_key():
         # A hosted agent's sandbox is shared by all its sessions and outlives each of them (the idle
         # reaper and the backend's own suspend end it): a session's teardown releases nothing, and an
@@ -365,7 +365,7 @@ def _evict_environment_for_task(task_id: Optional[str]) -> None:
     from tools.terminal_tool import (
         _active_environments, _env_lock, _last_activity, _resolve_container_task_id,
     )
-    from tools.environments.sandbox_scope import hosted_scope
+    from terminal_backends.hosted_scope import hosted_scope
     keys = {_resolve_container_task_id(task_id)}
     if task_id and hosted_scope() is None:  # a hosted scope evicts only its own sandbox
         keys.add(task_id)
