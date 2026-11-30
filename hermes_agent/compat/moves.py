@@ -9,6 +9,10 @@ target by the first key that names it, so the oldest one is listed first.
 """
 
 MOVES: dict[str, str] = {
+    "tools.browser_session": "browser.session",
+    "tools.browser_session_cloud": "browser.session_cloud",
+    "tools.browser_supervisor": "browser.supervisor",
+    "tools.browser_supervisor_capture": "browser.supervisor_capture",
     "tools.checkpoint_manager": "agent.checkpoints.manager",
     "tools.plugin_guard": "hermes_cli.plugins_install_scan",
     # Folded into session_rules.turns by the storage interface (#149567); the OpenViking and hermes-council pins import it.
