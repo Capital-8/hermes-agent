@@ -24,7 +24,8 @@ from gateway.platforms.base import SendResult
 from gateway.run_turn_runner import TurnRunner
 from gateway.session import SessionSource
 from gateway.turn_context import TurnContext
-from tools import approval, async_delegation as ad
+from approval import gate as approval
+from tools import async_delegation as ad
 
 SESSION = "agent:main:telegram:dm:111"
 
