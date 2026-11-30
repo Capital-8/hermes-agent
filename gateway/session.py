@@ -1011,7 +1011,7 @@ class SessionStore(
                 self._route_reset_reason(observed),
                 # The heal below moves the route onto the tip, so a worker row that compressed while the
                 # route still named it is judged on its continuation, which inherits created_source.
-                bool(tip and tip != sid and unbound and self._is_delegate_child_in_db(tip)),
+                bool(tip and tip != sid and unbound and self._is_delegate_child_in_db(tip, session_key)),
             )
         # Phase 2 (lock): apply the decisions to _entries.
         decision = self._apply_route_checks(session_key, checks, force_new, touch_activity, now, source)
