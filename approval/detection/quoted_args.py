@@ -56,20 +56,15 @@ class _ArgumentOwnership:
         self._word_set = functools.cache(lambda: frozenset(self._words()))
         self._findings = findings
         self._verdicts: dict[int, bool] = {}
-        self._segment_ends: dict[int, int] = {}
 
     def _owner(self, word: int) -> int | None:
-        """Start of the command word that owns the argument at *word*, when it is in the same segment."""
+        """Start of the command word that owns the argument at *word*: the nearest one before it, at most
+        ``_OWNER_SPAN_CHARS`` away (so each check scans a bounded gap) with no separator outside quotes between."""
         starts = self._words()
         index = bisect.bisect_left(starts, word) - 1
-        if index < 0 or self._segment_end(starts[index]) < word:
+        if index < 0 or word - starts[index] > _OWNER_SPAN_CHARS:
             return None
-        return starts[index]
-
-    def _segment_end(self, start: int) -> int:
-        if start not in self._segment_ends:  # once per command word, so the scan stays linear
-            self._segment_ends[start] = _SEGMENT_RE.match(self._command, start).end()
-        return self._segment_ends[start]
+        return starts[index] if _SEGMENT_RE.match(self._command, starts[index], word).end() == word else None
 
     def is_command_word(self, word: int) -> bool:
         if word in self._word_set():
@@ -88,11 +83,10 @@ class _ArgumentOwnership:
         if word not in self._verdicts:
             if len(self._verdicts) >= _OWNER_CHECKS:
                 return False
-            tail = _lifted(self._command[word:min(_SEGMENT_RE.match(self._command, word).end(), word + _OWNER_SPAN_CHARS)])
+            tail = _lifted(self._command[word:_SEGMENT_RE.match(self._command, word, word + _OWNER_SPAN_CHARS).end()])
             alone = self._findings("x " + tail)
             owner = self._owner(word)
-            owned = (self._findings(_lifted(self._command[owner:word]) + tail)
-                     if alone and owner is not None and word - owner <= _OWNER_SPAN_CHARS else alone)
+            owned = self._findings(_lifted(self._command[owner:word]) + tail) if alone and owner is not None else alone
             self._verdicts[word] = not alone or bool(owned - alone)
         return self._verdicts[word]
 
