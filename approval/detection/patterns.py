@@ -1606,6 +1606,13 @@ def _command_detection_variants(
                 yield variant
 
 
+def _reads_as_finding(text: str) -> bool:
+    """Whether any dangerous or hardline pattern matches *text* (the quoted-argument ownership check)."""
+    lowered = _lower_preserving_flags(text)
+    return any(rule.search(lowered) for rule, _ in DANGEROUS_PATTERNS_COMPILED) or any(
+        rule.search(lowered) for rule, _, _ in HARDLINE_PATTERNS_COMPILED)
+
+
 def _single_command_detection_variants(
         command: str, eval_depth: int = 0, capped: list[str] | None = None, *, floors: bool = False):
     from approval.detection.wrappers import literal_heredoc_bodies
@@ -1685,7 +1692,9 @@ def _single_command_detection_variants(
     # strips the backslash and leaves a real `;` that ends a segment-bounded match (`git -C my\\ repo push -f` too).
     joined = _join_escaped_word_chars(command)
     joined = _normalize_command_for_detection(_mask_quoted_newlines(joined)) if joined != command else ""
-    yield from filter(fresh, (joined, unquoted_literal_variant(command, _normalize_command_for_detection, _mark_command_starts, _iter_shell_command_word_spans)))  # rm '-rf' X (#131539)
+    unquoted = unquoted_literal_variant(command, _normalize_command_for_detection, _mark_command_starts,
+                                        _iter_shell_command_word_spans, _reads_as_finding)  # rm '-rf' X (#131539)
+    yield from filter(fresh, (joined, unquoted))
     # Quoting/escaping can spell an executable in pieces (r\m, r''m). Keep that deobfuscation scoped
     # to command words so arguments don't false-positive.
     # One variant with EVERY command word deobfuscated, not one full-length variant per word: a heredoc

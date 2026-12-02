@@ -20,22 +20,59 @@ _WORD_BREAKS = frozenset(" \t\r\n;&|()<>")
 # glob, `~`, `$`, backslash, brace or separator.
 _LITERAL_CHAR = re.compile(r"[A-Za-z0-9_./:@%+=,-]")
 _HEREDOC_OPERATOR_RE = re.compile(r"<<-?[ \t]*")
+# An argument's ownership check reads this much of its command (cut at the first separator), and runs
+# at most this many times per command; past the cap arguments keep their quotes, as on main.
+_OWNER_TAIL_CHARS = 256
+_OWNER_CHECKS = 16
+# find's program-running actions: the word after one is the program they run (`find . -exec 'rm' -rf {} +`).
+_FIND_EXEC_ACTION_RE = re.compile(r"(?<!\S)-(?:exec|execdir|ok|okdir)[ \t]+$")
 
 
-def _unquote_literal_spans(command: str, command_words, start: int = 0, end: int | None = None) -> str:
+class _ArgumentOwnership:
+    """Which words a lift may unquote: command words always, flags (``'-rf'``) always, and any other
+    argument (``systemctl 'stop'``, ``sed -i x '/etc/hosts'``) only while it stays an argument.
+
+    The detector's patterns match a program name anywhere (main refuses the bare ``find . -name rm
+    -print``), so a quoted argument such as ``find . -name 'rm' -print`` is data owned by ``find`` that
+    lifting would turn into an ``rm`` command. An argument whose own text, read past a non-command
+    prefix, already yields a finding is therefore left quoted (main's verdict for it).
+    """
+
+    def __init__(self, command: str, command_word_spans, reads_as_finding):
+        self._command = command
+        self._words = functools.cache(lambda: frozenset(word_start for word_start, _, _ in command_word_spans(command)))
+        self._reads_as_finding = reads_as_finding
+        self._verdicts: dict[int, bool] = {}
+
+    def is_command_word(self, word: int) -> bool:
+        return word in self._words() or bool(_FIND_EXEC_ACTION_RE.search(self._command, max(0, word - 16), word))
+
+    def keeps_argument(self, word: int) -> bool:
+        """True when the argument word at offset *word* stays an argument once unquoted."""
+        if word not in self._verdicts:
+            if len(self._verdicts) >= _OWNER_CHECKS:
+                return False
+            tail = re.split(r"[;&|\n]", self._command[word:word + _OWNER_TAIL_CHARS], maxsplit=1)[0]
+            first, sep, rest = tail.partition(" ")
+            text = "x " + first.replace("'", "").replace('"', "") + sep + rest
+            self._verdicts[word] = not self._reads_as_finding(text)
+        return self._verdicts[word]
+
+
+def _unquote_literal_spans(command: str, owner: _ArgumentOwnership, start: int = 0, end: int | None = None) -> str:
     """Drop the quotes around each quoted span that holds only plain literal characters.
 
     Only spans made of ``_LITERAL_CHAR`` are unquoted, so the result has the words and meaning of the
     original and quoted prose stays quoted. Only a span that opens its word, sits in a flag word
-    (``-r'f'``, ``--'hard'``) or in a command word (``k'ill'``; *command_words()* returns their start
-    offsets, computed on first use) is lifted: a splice inside an ordinary argument (``kick"start"``)
-    keeps main's verdict. A heredoc delimiter keeps its quotes (they make the body literal).
+    (``-r'f'``, ``--'hard'``) or in a command word (``k'ill'``) is lifted, and a word-opening span of
+    any other argument only when *owner* keeps it an argument: a splice inside an ordinary argument
+    (``kick"start"``) and a quoted program name given as data (``find -name 'rm'``) keep main's verdict. A heredoc delimiter keeps its quotes (they make the body literal).
     Substitutions inside double quotes are executable and recursed into.
     """
     delimiters = {match.end() for match in _HEREDOC_OPERATOR_RE.finditer(command, start, len(command) if end is None else end)}
     out: list[str] = []
     # head: the current word's first content char; word: its start offset (None between words).
-    opened, literal, head, word = 0, False, "", None
+    opened, literal, argument, head, word = 0, False, False, "", None
     for kind, i, j, quote in _scan_shell(command, start, end, subst="q", comments=True):
         word_break = quote is None and kind == "char" and command[i] in _WORD_BREAKS
         continuation = kind == "esc" and command[i + 1] == "\n"  # removed by the shell, not a char
@@ -44,16 +81,18 @@ def _unquote_literal_spans(command: str, command_words, start: int = 0, end: int
         if kind == "quote":
             if quote is None:
                 opened = len(out)
-                literal = word not in delimiters and (head in ("", "-") or word in command_words())
+                argument = head == "" and not owner.is_command_word(word)
+                literal = word not in delimiters and (head in ("", "-") or owner.is_command_word(word))
                 out.append(command[i])
-            elif literal and len(out) > opened + 1:
+            elif literal and len(out) > opened + 1 and (
+                    not argument or out[opened + 1].startswith("-") or owner.keeps_argument(word)):
                 out[opened] = ""
             else:
                 out.append(command[i])
             continue
         if kind == "subst" and j is not None:
             body_start = i + (2 if command.startswith("$(", i) else 1)
-            out += [command[i:body_start], _unquote_literal_spans(command, command_words, body_start, j - 1), command[j - 1:j]]
+            out += [command[i:body_start], _unquote_literal_spans(command, owner, body_start, j - 1), command[j - 1:j]]
         else:
             out.append(command[i:j])
         if quote and (kind != "char" or not _LITERAL_CHAR.fullmatch(command[i])):
@@ -65,27 +104,27 @@ def _unquote_literal_spans(command: str, command_words, start: int = 0, end: int
     return "".join(out)
 
 
-def unquoted_literal_variant(command: str, normalize, mark_starts, command_word_spans) -> str:
+def unquoted_literal_variant(command: str, normalize, mark_starts, command_word_spans, reads_as_finding) -> str:
     """Quoted literal arguments (``rm '-rf' /``, ``kill -9 '-1'``, ``git reset "--hard"``) as the
     command receives them, or ``""`` when nothing unquotes. Unquoted on the RAW quote state after
     grep PCRE operands are masked, so the quoted-data guards keep holding; command words already
     have their own deobfuscation pass, this covers the argument words that pass leaves alone.
-    *normalize*, *mark_starts* and *command_word_spans* are the detector's own normalizer,
-    command-start marker and command-word iterator."""
+    *normalize*, *mark_starts*, *command_word_spans* and *reads_as_finding* are the detector's own
+    normalizer, command-start marker, command-word iterator and pattern match."""
     if "'" not in command and '"' not in command:
         return ""
     grep_raw, _ = _grep_safe_detection_variant(_mask_quoted_newlines(command))
-    words = functools.cache(lambda: frozenset(word_start for word_start, _, _ in command_word_spans(grep_raw)))
+    owner = _ArgumentOwnership(grep_raw, command_word_spans, reads_as_finding)
     # A quoted-delimiter heredoc fed to a non-shell is literal data: its quotes stay, and no command
     # starts are marked inside it.
     pieces, bodies, cursor, size = [], [], 0, 0
     for body_start, body_end in literal_heredoc_bodies(grep_raw):
-        pieces.append(_unquote_literal_spans(grep_raw, words, cursor, body_start))
+        pieces.append(_unquote_literal_spans(grep_raw, owner, cursor, body_start))
         size += len(pieces[-1])
         bodies.append((size, size + body_end - body_start))  # the body's offsets in the unquoted text
         pieces.append(grep_raw[body_start:body_end])
         size, cursor = bodies[-1][1], body_end
-    unquoted = "".join(pieces) + _unquote_literal_spans(grep_raw, words, cursor)
+    unquoted = "".join(pieces) + _unquote_literal_spans(grep_raw, owner, cursor)
     if unquoted == grep_raw:
         return ""
     return normalize(mark_starts(unquoted, marker=" \n", skip=bodies))

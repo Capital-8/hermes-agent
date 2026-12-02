@@ -153,6 +153,7 @@ class TestQuotedLiteralArguments:
             ('git clean "-fdx"', "git clean -fdx"),
             ("git branch '-D' topic", "git branch -D topic"),
             ("find . '-exec' rm {} +", "find . -exec rm {} +"),
+            ("find . -exec 'rm' -rf {} +", "find . -exec rm -rf {} +"),
             ("sed '-i' s/a/b/ '/etc/hosts'", "sed -i s/a/b/ /etc/hosts"),
             ("systemctl 'stop' nginx", "systemctl stop nginx"),
         ],
@@ -176,3 +177,20 @@ class TestQuotedLiteralArguments:
     )
     def test_quoted_non_literal_text_stays_data(self, cmd, detector):
         assert detector(cmd)[0] is False, f"quoted data was promoted: {cmd!r}"
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            # A quoted program name given to another command is that command's data: unquoting
+            # `'rm'` must not make the search below read as `rm -print`.
+            "find . -name 'rm' -print",
+            'find . -name "rm" -prune',
+            "git log --grep 'rm' --reverse",
+            "echo 'rm' -rf",
+            "ls 'rm' -lr",
+            "grep -F '/usr/bin/rm' -r .",
+        ],
+    )
+    def test_quoted_program_name_owned_by_another_command_stays_data(self, cmd):
+        assert detect_dangerous_command(cmd)[0] is False, f"quoted argument read as a command: {cmd!r}"
+        assert detect_hardline_command(cmd)[0] is False, f"quoted argument read as a command (hardline): {cmd!r}"
