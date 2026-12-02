@@ -6,6 +6,7 @@ argument reached them with a leading quote and matched nothing (#131539). This m
 extra detection variant with those quotes removed; main's variants are untouched.
 """
 
+import bisect
 import functools
 import re
 
@@ -20,42 +21,70 @@ _WORD_BREAKS = frozenset(" \t\r\n;&|()<>")
 # glob, `~`, `$`, backslash, brace or separator.
 _LITERAL_CHAR = re.compile(r"[A-Za-z0-9_./:@%+=,-]")
 _HEREDOC_OPERATOR_RE = re.compile(r"<<-?[ \t]*")
-# An argument's ownership check reads this much of its command (cut at the first separator), and runs
-# at most this many times per command; past the cap arguments keep their quotes, as on main.
-_OWNER_TAIL_CHARS = 256
+# An argument's ownership check reads at most this much of its command on each side (cut at the first
+# separator), and runs at most this many times per command; past the cap arguments keep their quotes, as on main.
+_OWNER_SPAN_CHARS = 256
 _OWNER_CHECKS = 16
-# find's program-running actions: the word after one is the program they run (`find . -exec 'rm' -rf {} +`).
+# A literal-only quoted span, unquoted the way the lift would (the probe reads the planned rewrite).
+_LITERAL_SPAN_RE = re.compile(r"'([A-Za-z0-9_./:@%+=,-]*)'|\"([A-Za-z0-9_./:@%+=,-]*)\"")
+_SEPARATOR_RE = re.compile(r"[;&|\n]")
+# find's program-running actions: the word after one is the program find runs (`find . -exec 'rm' -rf {} +`).
+_PROGRAM_WORD_RE = re.compile(r"[^\s;&|()<>]*")
 _FIND_EXEC_ACTION_RE = re.compile(r"(?<!\S)-(?:exec|execdir|ok|okdir)[ \t]+$")
+
+
+def _lifted(text: str) -> str:
+    return _LITERAL_SPAN_RE.sub(lambda match: match.group(1) or match.group(2) or "", text)
 
 
 class _ArgumentOwnership:
     """Which words a lift may unquote: command words always, flags (``'-rf'``) always, and any other
-    argument (``systemctl 'stop'``, ``sed -i x '/etc/hosts'``) only while it stays an argument.
+    argument only when its owning command gives it a meaning of its own.
 
     The detector's patterns match a program name anywhere (main refuses the bare ``find . -name rm
-    -print``), so a quoted argument such as ``find . -name 'rm' -print`` is data owned by ``find`` that
-    lifting would turn into an ``rm`` command. An argument whose own text, read past a non-command
-    prefix, already yields a finding is therefore left quoted (main's verdict for it).
+    -print``), so the quoted ``find . -name 'rm' -print`` is data owned by ``find`` that lifting would
+    turn into an ``rm`` command. An argument is lifted when its own rewritten text (read past a
+    non-command prefix) yields no finding, or when its owning command word adds a finding to it
+    (``systemctl 'stop' x``, ``docker 'rm' --force x``, ``sed -i x '/etc/hosts'``); otherwise it keeps
+    its quotes and main's verdict (``echo 'rm' -rf``, ``git log --grep 'rm' --reverse``).
     """
 
-    def __init__(self, command: str, command_word_spans, reads_as_finding):
+    def __init__(self, command: str, command_word_spans, findings):
         self._command = command
-        self._words = functools.cache(lambda: frozenset(word_start for word_start, _, _ in command_word_spans(command)))
-        self._reads_as_finding = reads_as_finding
+        self._words = functools.cache(lambda: sorted(word_start for word_start, _, _ in command_word_spans(command)))
+        self._word_set = functools.cache(lambda: frozenset(self._words()))
+        self._findings = findings
         self._verdicts: dict[int, bool] = {}
 
-    def is_command_word(self, word: int) -> bool:
-        return word in self._words() or bool(_FIND_EXEC_ACTION_RE.search(self._command, max(0, word - 16), word))
+    def _owner(self, word: int) -> int | None:
+        """Start of the command word that owns the argument at *word*, when it is in the same segment."""
+        starts = self._words()
+        index = bisect.bisect_left(starts, word) - 1
+        if index < 0 or _SEPARATOR_RE.search(self._command, starts[index], word):
+            return None
+        return starts[index]
 
-    def keeps_argument(self, word: int) -> bool:
-        """True when the argument word at offset *word* stays an argument once unquoted."""
+    def is_command_word(self, word: int) -> bool:
+        if word in self._word_set():
+            return True
+        # The program a find action runs is a command word too, only when find owns the action.
+        owner = self._owner(word)
+        if owner is None or not _FIND_EXEC_ACTION_RE.search(_lifted(self._command[max(owner, word - 24):word])):
+            return False
+        program = _lifted(_PROGRAM_WORD_RE.match(self._command, owner).group())
+        return program.rsplit("/", 1)[-1].lower() == "find"
+
+    def lifts_argument(self, word: int) -> bool:
+        """True when the argument word at offset *word* may be unquoted."""
         if word not in self._verdicts:
             if len(self._verdicts) >= _OWNER_CHECKS:
                 return False
-            tail = re.split(r"[;&|\n]", self._command[word:word + _OWNER_TAIL_CHARS], maxsplit=1)[0]
-            first, sep, rest = tail.partition(" ")
-            text = "x " + first.replace("'", "").replace('"', "") + sep + rest
-            self._verdicts[word] = not self._reads_as_finding(text)
+            tail = _lifted(_SEPARATOR_RE.split(self._command[word:word + _OWNER_SPAN_CHARS], maxsplit=1)[0])
+            alone = self._findings("x " + tail)
+            owner = self._owner(word)
+            owned = (self._findings(_lifted(self._command[owner:word]) + tail)
+                     if alone and owner is not None and word - owner <= _OWNER_SPAN_CHARS else alone)
+            self._verdicts[word] = not alone or bool(owned - alone)
         return self._verdicts[word]
 
 
@@ -66,7 +95,8 @@ def _unquote_literal_spans(command: str, owner: _ArgumentOwnership, start: int =
     original and quoted prose stays quoted. Only a span that opens its word, sits in a flag word
     (``-r'f'``, ``--'hard'``) or in a command word (``k'ill'``) is lifted, and a word-opening span of
     any other argument only when *owner* keeps it an argument: a splice inside an ordinary argument
-    (``kick"start"``) and a quoted program name given as data (``find -name 'rm'``) keep main's verdict. A heredoc delimiter keeps its quotes (they make the body literal).
+    (``kick"start"``) and a quoted program name given as data (``find -name 'rm'``) keep main's
+    verdict. A heredoc delimiter keeps its quotes (they make the body literal).
     Substitutions inside double quotes are executable and recursed into.
     """
     delimiters = {match.end() for match in _HEREDOC_OPERATOR_RE.finditer(command, start, len(command) if end is None else end)}
@@ -85,7 +115,7 @@ def _unquote_literal_spans(command: str, owner: _ArgumentOwnership, start: int =
                 literal = word not in delimiters and (head in ("", "-") or owner.is_command_word(word))
                 out.append(command[i])
             elif literal and len(out) > opened + 1 and (
-                    not argument or out[opened + 1].startswith("-") or owner.keeps_argument(word)):
+                    not argument or out[opened + 1].startswith("-") or owner.lifts_argument(word)):
                 out[opened] = ""
             else:
                 out.append(command[i])
@@ -104,17 +134,17 @@ def _unquote_literal_spans(command: str, owner: _ArgumentOwnership, start: int =
     return "".join(out)
 
 
-def unquoted_literal_variant(command: str, normalize, mark_starts, command_word_spans, reads_as_finding) -> str:
+def unquoted_literal_variant(command: str, normalize, mark_starts, command_word_spans, findings) -> str:
     """Quoted literal arguments (``rm '-rf' /``, ``kill -9 '-1'``, ``git reset "--hard"``) as the
     command receives them, or ``""`` when nothing unquotes. Unquoted on the RAW quote state after
     grep PCRE operands are masked, so the quoted-data guards keep holding; command words already
     have their own deobfuscation pass, this covers the argument words that pass leaves alone.
-    *normalize*, *mark_starts*, *command_word_spans* and *reads_as_finding* are the detector's own
-    normalizer, command-start marker, command-word iterator and pattern match."""
+    *normalize*, *mark_starts*, *command_word_spans* and *findings* are the detector's own normalizer,
+    command-start marker, command-word iterator and pattern-match description set."""
     if "'" not in command and '"' not in command:
         return ""
     grep_raw, _ = _grep_safe_detection_variant(_mask_quoted_newlines(command))
-    owner = _ArgumentOwnership(grep_raw, command_word_spans, reads_as_finding)
+    owner = _ArgumentOwnership(grep_raw, command_word_spans, findings)
     # A quoted-delimiter heredoc fed to a non-shell is literal data: its quotes stay, and no command
     # starts are marked inside it.
     pieces, bodies, cursor, size = [], [], 0, 0

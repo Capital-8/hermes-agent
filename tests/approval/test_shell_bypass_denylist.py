@@ -154,6 +154,9 @@ class TestQuotedLiteralArguments:
             ("git branch '-D' topic", "git branch -D topic"),
             ("find . '-exec' rm {} +", "find . -exec rm {} +"),
             ("find . -exec 'rm' -rf {} +", "find . -exec rm -rf {} +"),
+            ("find . '-exec' 'rm' -rf {} +", "find . -exec rm -rf {} +"),
+            # The owning command gives a quoted subcommand its meaning.
+            ("docker 'rm' --force db", "docker rm --force db"),
             ("sed '-i' s/a/b/ '/etc/hosts'", "sed -i s/a/b/ /etc/hosts"),
             ("systemctl 'stop' nginx", "systemctl stop nginx"),
         ],
@@ -189,6 +192,10 @@ class TestQuotedLiteralArguments:
             "echo 'rm' -rf",
             "ls 'rm' -lr",
             "grep -F '/usr/bin/rm' -r .",
+            # The ownership check reads the whole rewrite: the quoted flag after the name is lifted too.
+            "find . -name 'rm' '-print'",
+            # -exec names a program only when find owns it.
+            "echo -exec 'rm' -rf",
         ],
     )
     def test_quoted_program_name_owned_by_another_command_stays_data(self, cmd):

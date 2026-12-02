@@ -1606,11 +1606,11 @@ def _command_detection_variants(
                 yield variant
 
 
-def _reads_as_finding(text: str) -> bool:
-    """Whether any dangerous or hardline pattern matches *text* (the quoted-argument ownership check)."""
+def _pattern_findings(text: str) -> frozenset[str]:
+    """Descriptions of the dangerous and hardline patterns matching *text* (the quoted-argument ownership check)."""
     lowered = _lower_preserving_flags(text)
-    return any(rule.search(lowered) for rule, _ in DANGEROUS_PATTERNS_COMPILED) or any(
-        rule.search(lowered) for rule, _, _ in HARDLINE_PATTERNS_COMPILED)
+    return frozenset(description for rule, description, *_ in (*DANGEROUS_PATTERNS_COMPILED, *HARDLINE_PATTERNS_COMPILED)
+                     if rule.search(lowered))
 
 
 def _single_command_detection_variants(
@@ -1693,7 +1693,7 @@ def _single_command_detection_variants(
     joined = _join_escaped_word_chars(command)
     joined = _normalize_command_for_detection(_mask_quoted_newlines(joined)) if joined != command else ""
     unquoted = unquoted_literal_variant(command, _normalize_command_for_detection, _mark_command_starts,
-                                        _iter_shell_command_word_spans, _reads_as_finding)  # rm '-rf' X (#131539)
+                                        _iter_shell_command_word_spans, _pattern_findings)  # rm '-rf' X (#131539)
     yield from filter(fresh, (joined, unquoted))
     # Quoting/escaping can spell an executable in pieces (r\m, r''m). Keep that deobfuscation scoped
     # to command words so arguments don't false-positive.
