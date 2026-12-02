@@ -398,26 +398,8 @@ def test_script_killed_right_after_spawning_the_update_leaves_a_live_marker(tmp_
         deadline = time.monotonic() + 60
         _note(['LEGACY', json.dumps(seen)])
         while (lines := _note(_marker_lines(marker)))[:1] in ([], [str(script.pid)]):   # the custodian takes over
-            if time.monotonic() >= deadline:
-                import glob
-                from tests.scripts.desktop_update.windows_handoff_support import _log
-                files = []
-                for f in sorted(glob.glob(str(home / '*')) + glob.glob(str(home / '.*'))):
-                    try:
-                        files.append((f, Path(f).read_bytes()[:400]))
-                    except OSError as exc:
-                        files.append((f, repr(exc)))
-                ps = subprocess.run(['powershell', '-NoProfile', '-Command',
-                                     'Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*custody*" -or $_.CommandLine -like "*hermes_cli*" } | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)\" }'],
-                                    capture_output=True, text=True, check=False).stdout
-                dump = (f'DIAG script={script.pid} child={child}\nHIST={hist!r}\nFILES={files!r}\nPROCS=\n{ps}\nLOG=\n{_log(home)}\n')
-                out = ROOT / 'diag-out'
-                out.mkdir(exist_ok=True)
-                (out / f'diag-{os.getpid()}-{script.pid}.txt').write_text(dump, encoding='utf-8')
-                raise AssertionError(dump)
+            assert time.monotonic() < deadline, lines
             time.sleep(0.1)
-        (ROOT / 'diag-out').mkdir(exist_ok=True)
-        (ROOT / 'diag-out' / f'pass-{os.getpid()}-{script.pid}.txt').write_text(repr(hist), encoding='utf-8')
         assert lines[3].startswith('delegate:'), lines
         delegate = int(lines[3].split()[0].split(':')[1])
         assert delegate in (child, _parent_pid(child), _parent_pid(_parent_pid(child)))  # update or its launcher
@@ -436,12 +418,34 @@ def test_script_killed_right_after_spawning_the_update_leaves_a_live_marker(tmp_
                 check=False,
         ).stdout.find(str(delegate)) >= 0:
             time.sleep(0.2)
-        while marker.exists():   # the custodian releases once the delegate is gone
+        _note(['HOLD-RELEASED+DELEGATE-GONE'])
+        while _note(_marker_lines(marker)) is not None and marker.exists():   # the custodian releases once the delegate is gone
             assert time.monotonic() < deadline, _marker_lines(marker)
             time.sleep(0.2)
         assert legacy_read(home)['live'] is None
         _, code, out = _run(home, '-SelfTestMarker', '-NoMarkerCleanup', install=install)
         assert code == 0, out
+        from tests.scripts.desktop_update.windows_handoff_support import _log
+        (ROOT / 'diag-out').mkdir(exist_ok=True)
+        (ROOT / 'diag-out' / f'pass-{os.getpid()}-{script.pid}.txt').write_text(
+            repr(hist) + '\n' + '\n'.join(l for l in _log(home).splitlines() if 'marker' in l or 'custod' in l or 'gone' in l), encoding='utf-8')
+    except BaseException:
+        import glob
+        from tests.scripts.desktop_update.windows_handoff_support import _log
+        files = []
+        for f in sorted(glob.glob(str(home / '*')) + glob.glob(str(home / '.*'))):
+            try:
+                files.append((f, Path(f).read_bytes()[:400]))
+            except OSError as exc:
+                files.append((f, repr(exc)))
+        ps = subprocess.run(['powershell', '-NoProfile', '-Command',
+                             'Get-CimInstance Win32_Process | ForEach-Object { [string]$_.ProcessId + " " + [string]$_.ParentProcessId + " " + $_.CommandLine }'],
+                            capture_output=True, text=True, check=False).stdout
+        ps = '\n'.join(line for line in ps.splitlines() if 'custody' in line or 'hermes_cli' in line or 'checkout' in line)
+        dump = f'DIAG script={script.pid}\nHIST={locals().get("hist")!r}\nFILES={files!r}\nPROCS=\n{ps}\nLOG=\n{_log(home)}\n'
+        (ROOT / 'diag-out').mkdir(exist_ok=True)
+        (ROOT / 'diag-out' / f'diag-{os.getpid()}-{script.pid}.txt').write_text(dump, encoding='utf-8')
+        raise
     finally:
         hold.touch()
         if script.poll() is None:
