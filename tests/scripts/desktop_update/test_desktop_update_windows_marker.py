@@ -376,9 +376,16 @@ def test_script_killed_right_after_spawning_the_update_leaves_a_live_marker(tmp_
             assert time.monotonic() < deadline and script.poll() is None, 'update child never started'
             time.sleep(0.02)
         # Kill the script the moment the delegate line is there (at most 3 s after the spawn).
+        hist = []
+        t0 = time.monotonic()
+        def _note(lines):
+            if not hist or hist[-1][1] != lines:
+                hist.append((round(time.monotonic() - t0, 3), lines))
+            return lines
         settle = time.monotonic() + 3
-        while time.monotonic() < settle and not any(line.startswith('delegate:') for line in _marker_lines(marker)):
+        while time.monotonic() < settle and not any(line.startswith('delegate:') for line in _note(_marker_lines(marker))):
             time.sleep(0.01)
+        _note(['KILL', str(script.pid)])
         a7 = _HeldLock(home)   # no marker mutation (a takeover included) until we let go
         try:
             subprocess.run(['taskkill', '/F', '/PID', str(script.pid)], capture_output=True, check=True)
@@ -389,9 +396,28 @@ def test_script_killed_right_after_spawning_the_update_leaves_a_live_marker(tmp_
             a7.release()
         child = int(child_pid_file.read_text(encoding='utf-8-sig'))
         deadline = time.monotonic() + 60
-        while (lines := _marker_lines(marker))[:1] in ([], [str(script.pid)]):   # the custodian takes over
-            assert time.monotonic() < deadline, lines
+        _note(['LEGACY', json.dumps(seen)])
+        while (lines := _note(_marker_lines(marker)))[:1] in ([], [str(script.pid)]):   # the custodian takes over
+            if time.monotonic() >= deadline:
+                import glob
+                from tests.scripts.desktop_update.windows_handoff_support import _log
+                files = []
+                for f in sorted(glob.glob(str(home / '*')) + glob.glob(str(home / '.*'))):
+                    try:
+                        files.append((f, Path(f).read_bytes()[:400]))
+                    except OSError as exc:
+                        files.append((f, repr(exc)))
+                ps = subprocess.run(['powershell', '-NoProfile', '-Command',
+                                     'Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*custody*" -or $_.CommandLine -like "*hermes_cli*" } | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)\" }'],
+                                    capture_output=True, text=True, check=False).stdout
+                dump = (f'DIAG script={script.pid} child={child}\nHIST={hist!r}\nFILES={files!r}\nPROCS=\n{ps}\nLOG=\n{_log(home)}\n')
+                out = ROOT / 'diag-out'
+                out.mkdir(exist_ok=True)
+                (out / f'diag-{os.getpid()}-{script.pid}.txt').write_text(dump, encoding='utf-8')
+                raise AssertionError(dump)
             time.sleep(0.1)
+        (ROOT / 'diag-out').mkdir(exist_ok=True)
+        (ROOT / 'diag-out' / f'pass-{os.getpid()}-{script.pid}.txt').write_text(repr(hist), encoding='utf-8')
         assert lines[3].startswith('delegate:'), lines
         delegate = int(lines[3].split()[0].split(':')[1])
         assert delegate in (child, _parent_pid(child), _parent_pid(_parent_pid(child)))  # update or its launcher
