@@ -27,7 +27,8 @@ _OWNER_SPAN_CHARS = 256
 _OWNER_CHECKS = 16
 # A literal-only quoted span, unquoted the way the lift would (the probe reads the planned rewrite).
 _LITERAL_SPAN_RE = re.compile(r"'([A-Za-z0-9_./:@%+=,-]*)'|\"([A-Za-z0-9_./:@%+=,-]*)\"")
-_SEPARATOR_RE = re.compile(r"[;&|\n]")
+# The rest of a command segment: up to the first separator outside quotes (an unclosed quote runs to the end).
+_SEGMENT_RE = re.compile(r"""(?:'[^']*+'?|"(?:[^"\\]|\\.)*+"?|\\.|[^;&|\n'"\\])*+""", re.DOTALL)
 # find's program-running actions: the word after one is the program find runs (`find . -exec 'rm' -rf {} +`).
 _PROGRAM_WORD_RE = re.compile(r"[^\s;&|()<>]*")
 _FIND_EXEC_ACTION_RE = re.compile(r"(?<!\S)-(?:exec|execdir|ok|okdir)[ \t]+$")
@@ -55,21 +56,29 @@ class _ArgumentOwnership:
         self._word_set = functools.cache(lambda: frozenset(self._words()))
         self._findings = findings
         self._verdicts: dict[int, bool] = {}
+        self._segment_ends: dict[int, int] = {}
 
     def _owner(self, word: int) -> int | None:
         """Start of the command word that owns the argument at *word*, when it is in the same segment."""
         starts = self._words()
         index = bisect.bisect_left(starts, word) - 1
-        if index < 0 or _SEPARATOR_RE.search(self._command, starts[index], word):
+        if index < 0 or self._segment_end(starts[index]) < word:
             return None
         return starts[index]
+
+    def _segment_end(self, start: int) -> int:
+        if start not in self._segment_ends:  # once per command word, so the scan stays linear
+            self._segment_ends[start] = _SEGMENT_RE.match(self._command, start).end()
+        return self._segment_ends[start]
 
     def is_command_word(self, word: int) -> bool:
         if word in self._word_set():
             return True
         # The program a find action runs is a command word too, only when find owns the action.
+        if not _FIND_EXEC_ACTION_RE.search(_lifted(self._command[max(0, word - 24):word])):
+            return False
         owner = self._owner(word)
-        if owner is None or not _FIND_EXEC_ACTION_RE.search(_lifted(self._command[max(owner, word - 24):word])):
+        if owner is None:
             return False
         program = _lifted(_PROGRAM_WORD_RE.match(self._command, owner).group())
         return program.rsplit("/", 1)[-1].lower() == "find"
@@ -79,7 +88,7 @@ class _ArgumentOwnership:
         if word not in self._verdicts:
             if len(self._verdicts) >= _OWNER_CHECKS:
                 return False
-            tail = _lifted(_SEPARATOR_RE.split(self._command[word:word + _OWNER_SPAN_CHARS], maxsplit=1)[0])
+            tail = _lifted(self._command[word:min(_SEGMENT_RE.match(self._command, word).end(), word + _OWNER_SPAN_CHARS)])
             alone = self._findings("x " + tail)
             owner = self._owner(word)
             owned = (self._findings(_lifted(self._command[owner:word]) + tail)
