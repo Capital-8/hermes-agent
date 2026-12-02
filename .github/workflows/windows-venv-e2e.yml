@@ -47,11 +47,11 @@ jobs:
             echo "LANE $l pass=$pass fail=$fail"
           }
           lanes=""
-          for l in 1 2 3 4; do lane $l > "lane-$l.txt" 2>&1 & lanes="$lanes $!"; done
+          for l in 1 2 3 4 5 6 7 8; do lane $l > "lane-$l.txt" 2>&1 & lanes="$lanes $!"; done
           wait $lanes
           touch stop-churn; sleep 2
           cat lane-*.txt
-          echo "RESULT fails=$(cat lane-*.txt | grep -o 'fail=[0-9]*' | cut -d= -f2 | awk '{s+=$1} END {print s}')/60"
+          echo "RESULT fails=$(cat lane-*.txt | grep -o 'fail=[0-9]*' | cut -d= -f2 | awk '{s+=$1} END {print s}')/120"
           ls diag-out || true
           for f in diag-out/diag-*.txt; do [ -f "$f" ] && { echo "=== $f"; cat "$f"; }; done
-          for f in diag-out/pass-*.txt; do [ -f "$f" ] && { echo "=== $f"; cat "$f"; echo; }; done | head -c 12000
+          for f in diag-out/pass-*.txt; do [ -f "$f" ] && { echo "=== $f"; cat "$f"; echo; }; done | head -c 3000 || true
