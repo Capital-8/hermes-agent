@@ -40,7 +40,7 @@ jobs:
           for c in 1 2 3 4 5 6; do ( while [ ! -f stop-churn ]; do cmd //c exit >/dev/null 2>&1; done ) & done
           lane() {
             local l=$1 pass=0 fail=0
-            for i in $(seq 1 ${ITER:-15}); do
+            for i in $(seq 1 ${ITER:-20}); do
               if HERMES_TEST_FILE_RETRIES=0 bash scripts/run_tests.sh "$T" -k test_script_killed_right_after > "run-$l-$i.log" 2>&1; then pass=$((pass+1)); else fail=$((fail+1)); grep -E "^E |FAILED|Error" "run-$l-$i.log" | head -12; fi
               grep -h "Summary" "run-$l-$i.log" | tail -1
             done
@@ -51,7 +51,7 @@ jobs:
           wait $lanes
           touch stop-churn; sleep 2
           cat lane-*.txt
-          echo "RESULT fails=$(cat lane-*.txt | grep -o 'fail=[0-9]*' | cut -d= -f2 | awk '{s+=$1} END {print s}')/120"
+          echo "RESULT fails=$(cat lane-*.txt | grep -o 'fail=[0-9]*' | cut -d= -f2 | awk '{s+=$1} END {print s}')/160"
           ls diag-out || true
           for f in diag-out/diag-*.txt; do [ -f "$f" ] && { echo "=== $f"; cat "$f"; }; done
           for f in diag-out/pass-*.txt; do [ -f "$f" ] && { echo "=== $f"; cat "$f"; echo; }; done | head -c 3000 || true

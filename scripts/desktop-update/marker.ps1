@@ -80,13 +80,17 @@ function Get-LiveProcessCt([int64]$ProcessId, [switch]$Fresh) {
     $id = [int]$ProcessId
     $p = Get-Process -Id $id -ErrorAction SilentlyContinue
     $alive = [bool]$p
-    if ($alive) { try { $alive = -not $p.HasExited } catch {} }
+    $diagHe = 'nogp'
+    if ($alive) { try { $alive = -not $p.HasExited; $diagHe = "$(-not $alive)" } catch { $diagHe = "THROW:$($_.Exception.GetType().Name):$($_.Exception.Message)" } }
     if (-not $alive) {
         $script:ProcessCtCache.Remove($id)
         return @{ Alive = $false; Ct = $null }
     }
     if ($Fresh -or -not $script:ProcessCtCache.ContainsKey($id)) {
         $script:ProcessCtCache[$id] = Get-ProcessCreationCt $id
+        if ($MarkerOp -ceq 'custody') {
+            Write-HandoffLog "DIAG probe pid=$id fresh=$Fresh name=$($p.ProcessName) hasExited=$diagHe start=$(try { $p.StartTime.ToString('o') } catch { 'x' }) ct=$($script:ProcessCtCache[$id])"
+        }
     }
     return @{ Alive = $true; Ct = $script:ProcessCtCache[$id] }
 }

@@ -369,6 +369,9 @@ function Invoke-MarkerCustody([int]$Of) {
         Update-MarkerHeartbeat
         Start-Sleep -Seconds 1
     }
+    $dgp = Get-Process -Id $info.DelegatePid -ErrorAction SilentlyContinue
+    $dhe = if ($dgp) { try { "$($dgp.HasExited)" } catch { "THROW:$($_.Exception.Message)" } } else { 'nogp' }
+    Write-HandoffLog "DIAG loop-ended delegate=$($info.DelegatePid) waited=$waited gp=$([bool]$dgp) name=$($dgp.ProcessName) hasExited=$dhe"
     Invoke-MarkerRelease
 }
 
