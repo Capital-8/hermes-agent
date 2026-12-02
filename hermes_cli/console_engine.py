@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Literal, NoReturn, Sequence
 
+from hermes_cli.config_backend import ConfigIgnoredError, user_config_ignored
 from utils.text import strip_ansi as _strip_ansi
 
 
@@ -403,6 +404,8 @@ class HermesConsoleEngine:
                     self.history.append(raw_line)
                 return builtin
             command, args = self._resolve_command(tokens)
+            if command.mutating and user_config_ignored():  # as `hermes` refuses it in this run
+                raise ConsoleCommandError(str(ConfigIgnoredError()))
             if command.mutating and not confirmed:
                 return ConsoleResult(
                     "confirm_required",
