@@ -29,9 +29,21 @@ _OWNER_CHECKS = 16
 _LITERAL_SPAN_RE = re.compile(r"'([A-Za-z0-9_./:@%+=,-]*)'|\"([A-Za-z0-9_./:@%+=,-]*)\"")
 # The rest of a command segment: up to the first separator outside quotes (an unclosed quote runs to the end).
 _SEGMENT_RE = re.compile(r"""(?:'[^']*+'?|"(?:[^"\\]|\\.)*+"?|\\.|[^;&|\n'"\\])*+""", re.DOTALL)
+_SEPARATOR = frozenset(";&|\n")
 # find's program-running actions: the word after one is the program find runs (`find . -exec 'rm' -rf {} +`).
 _PROGRAM_WORD_RE = re.compile(r"[^\s;&|()<>]*")
 _FIND_EXEC_ACTION_RE = re.compile(r"(?<!\S)-(?:exec|execdir|ok|okdir)[ \t]+$")
+
+
+def _separator_offsets(command: str) -> list[int]:
+    """Offsets of every separator outside quotes, in order (one linear scan)."""
+    offsets, pos = [], 0
+    while pos < len(command):
+        pos = _SEGMENT_RE.match(command, pos).end()
+        if pos < len(command) and command[pos] in _SEPARATOR:
+            offsets.append(pos)
+        pos += 1
+    return offsets
 
 
 def _lifted(text: str) -> str:
@@ -54,17 +66,26 @@ class _ArgumentOwnership:
         self._command = command
         self._words = functools.cache(lambda: sorted(word_start for word_start, _, _ in command_word_spans(command)))
         self._word_set = functools.cache(lambda: frozenset(self._words()))
+        self._separators = functools.cache(lambda: _separator_offsets(command))
         self._findings = findings
         self._verdicts: dict[int, bool] = {}
 
     def _owner(self, word: int) -> int | None:
-        """Start of the command word that owns the argument at *word*: the nearest one before it, at most
-        ``_OWNER_SPAN_CHARS`` away (so each check scans a bounded gap) with no separator outside quotes between."""
+        """Start of the command word that owns the argument at *word*: the nearest one before it with no
+        separator outside quotes between (the separators are found in one pass over the command)."""
         starts = self._words()
         index = bisect.bisect_left(starts, word) - 1
-        if index < 0 or word - starts[index] > _OWNER_SPAN_CHARS:
+        if index < 0:
             return None
-        return starts[index] if _SEGMENT_RE.match(self._command, starts[index], word).end() == word else None
+        separators = self._separators()
+        between = bisect.bisect_right(separators, starts[index])
+        return starts[index] if between == len(separators) or separators[between] >= word else None
+
+    def _owner_prefix(self, owner: int, word: int) -> str:
+        """The owning command word and the text just before *word* (bounded), as the rewrite reads them."""
+        program_end = _PROGRAM_WORD_RE.match(self._command, owner).end()
+        gap = self._command[max(program_end, word - _OWNER_SPAN_CHARS):word]
+        return _lifted(self._command[owner:program_end] + (" " if gap[:1] not in ("", " ") else "") + gap)
 
     def is_command_word(self, word: int) -> bool:
         if word in self._word_set():
@@ -86,7 +107,7 @@ class _ArgumentOwnership:
             tail = _lifted(self._command[word:_SEGMENT_RE.match(self._command, word, word + _OWNER_SPAN_CHARS).end()])
             alone = self._findings("x " + tail)
             owner = self._owner(word)
-            owned = self._findings(_lifted(self._command[owner:word]) + tail) if alone and owner is not None else alone
+            owned = self._findings(self._owner_prefix(owner, word) + tail) if alone and owner is not None else alone
             self._verdicts[word] = not alone or bool(owned - alone)
         return self._verdicts[word]
 

@@ -157,6 +157,9 @@ class TestQuotedLiteralArguments:
             ("find . '-exec' 'rm' -rf {} +", "find . -exec rm -rf {} +"),
             # A quoted separator does not end find's command, so find still owns the action.
             ("find . -name 'a;b' -exec 'rm' -rf {} +", "find . -name 'a;b' -exec rm -rf {} +"),
+            # Ownership holds however far the action sits from find.
+            (f"find . -path '{'x/' * 150}' -prune -o -exec 'rm' -rf {{}} +",
+             f"find . -path '{'x/' * 150}' -prune -o -exec rm -rf {{}} +"),
             # The owning command gives a quoted subcommand its meaning.
             ("docker 'rm' --force db", "docker rm --force db"),
             ("sed '-i' s/a/b/ '/etc/hosts'", "sed -i s/a/b/ /etc/hosts"),
