@@ -27,22 +27,21 @@ _OWNER_SPAN_CHARS = 256
 _OWNER_CHECKS = 16
 # A literal-only quoted span, unquoted the way the lift would (the probe reads the planned rewrite).
 _LITERAL_SPAN_RE = re.compile(r"'([A-Za-z0-9_./:@%+=,-]*)'|\"([A-Za-z0-9_./:@%+=,-]*)\"")
-# The rest of a command segment: up to the first separator outside quotes (an unclosed quote runs to the end).
-_SEGMENT_RE = re.compile(r"""(?:'[^']*+'?|"(?:[^"\\]|\\.)*+"?|\\.|[^;&|\n'"\\])*+""", re.DOTALL)
 _SEPARATOR = frozenset(";&|\n")
 # find's program-running actions: the word after one is the program find runs (`find . -exec 'rm' -rf {} +`).
 _PROGRAM_WORD_RE = re.compile(r"[^\s;&|()<>]*")
 _FIND_EXEC_ACTION_RE = re.compile(r"(?<!\S)-(?:exec|execdir|ok|okdir)[ \t]+$")
 
 
-def _separator_offsets(command: str) -> list[int]:
-    """Offsets of every separator outside quotes, in order (one linear scan)."""
-    offsets, pos = [], 0
-    while pos < len(command):
-        pos = _SEGMENT_RE.match(command, pos).end()
-        if pos < len(command) and command[pos] in _SEPARATOR:
-            offsets.append(pos)
-        pos += 1
+def _separator_offsets(command: str, start: int = 0, end: int | None = None, offsets: list[int] | None = None) -> list[int]:
+    """Offsets of every unquoted separator, in order: one pass of the shared shell scanner, and a
+    substitution inside double quotes (`"$(find . -name "a;b" ...)"`) is scanned with its own quote state."""
+    offsets = [] if offsets is None else offsets
+    for kind, i, j, quote in _scan_shell(command, start, end, subst="q", comments=True):
+        if kind == "subst" and j is not None:
+            _separator_offsets(command, i + (2 if command.startswith("$(", i) else 1), j - 1, offsets)
+        elif kind == "char" and quote is None and command[i] in _SEPARATOR:
+            offsets.append(i)
     return offsets
 
 
@@ -70,16 +69,18 @@ class _ArgumentOwnership:
         self._findings = findings
         self._verdicts: dict[int, bool] = {}
 
+    def _segment_end(self, pos: int) -> int:
+        """Offset of the first unquoted separator after *pos* (the command's length when none)."""
+        separators = self._separators()
+        index = bisect.bisect_right(separators, pos)
+        return separators[index] if index < len(separators) else len(self._command)
+
     def _owner(self, word: int) -> int | None:
         """Start of the command word that owns the argument at *word*: the nearest one before it with no
-        separator outside quotes between (the separators are found in one pass over the command)."""
+        unquoted separator between, at any distance."""
         starts = self._words()
         index = bisect.bisect_left(starts, word) - 1
-        if index < 0:
-            return None
-        separators = self._separators()
-        between = bisect.bisect_right(separators, starts[index])
-        return starts[index] if between == len(separators) or separators[between] >= word else None
+        return starts[index] if index >= 0 and self._segment_end(starts[index]) >= word else None
 
     def _owner_prefix(self, owner: int, word: int) -> str:
         """The owning command word and the text just before *word* (bounded), as the rewrite reads them."""
@@ -104,7 +105,7 @@ class _ArgumentOwnership:
         if word not in self._verdicts:
             if len(self._verdicts) >= _OWNER_CHECKS:
                 return False
-            tail = _lifted(self._command[word:_SEGMENT_RE.match(self._command, word, word + _OWNER_SPAN_CHARS).end()])
+            tail = _lifted(self._command[word:min(self._segment_end(word), word + _OWNER_SPAN_CHARS)])
             alone = self._findings("x " + tail)
             owner = self._owner(word)
             owned = self._findings(self._owner_prefix(owner, word) + tail) if alone and owner is not None else alone
