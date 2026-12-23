@@ -7570,6 +7570,7 @@
     "statusStack.coding.revertAllConfirm",
     "statusStack.coding.revertAllCount",
     "statusStack.coding.revertConfirm",
+    "statusStack.coding.revertFolderConfirm",
     "statusStack.coding.review",
     "statusStack.coding.scopeBranch",
     "statusStack.coding.scopeLastTurn",
