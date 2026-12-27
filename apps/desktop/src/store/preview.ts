@@ -3,6 +3,7 @@ import { atom, computed } from 'nanostores'
 
 import { findGroup, findGroupOfPane } from '@/components/pane-shell/tree/model'
 import {
+  $hiddenTreePanes,
   $layoutTree,
   $narrowViewport,
   dismissTreePane,
@@ -33,9 +34,11 @@ import {
   $pendingRuntimeByTab,
   $primarySelectionIsListed,
   $rotatedSessionIds,
+  $selectionIsListed,
   bucketTabsFor,
   currentSessionId,
   drawerShowsTab,
+  drawerShowsTabAcrossChats,
   ownerIdentity,
   type PreviewOwner,
   setPendingRuntime
@@ -49,7 +52,7 @@ import {
   getSessionOwnerHint,
   sessionMatchesStoredId
 } from './session'
-import { $focusedStoredSessionId, $visibleChatSessions } from './session-focus'
+import { $focusedSessionIsTile, $focusedStoredSessionId, $visibleChatSessions } from './session-focus'
 import { $portalShell } from './shell-variant'
 import { canOpenBrowserWindow, isBrowserWindow, openBrowserInNewWindow, windowBrowserTabId } from './windows'
 
@@ -448,32 +451,24 @@ export function previewTabIdsVisibleTo(owner: PreviewOwner): string[] {
   return buckets.flatMap(([key, tabs]) => bucketTabsFor(tabs, who, key, viewKey)).map(tab => tab.id)
 }
 
-// The list handed out last. A layout edit that leaves every drawer as it was
-// (a split settling, a zone re-fronting its tab) must not re-home or re-front
-// a preview: the subscribers act on a CHANGE, not on a recompute.
-let shownPreviewTabs: PreviewTab[] = []
-
-/** Tabs every chat ON SCREEN sees. The layout-tree mirror renders only these,
- *  so a session switch swaps the drawer; hidden tabs stay in `$previewTabs`.
- *  A split shows several chats at once (HADESK-1349): each keeps its own
- *  preview tabs mounted while it stays visible, and switching focus between
- *  two of them must not unmount either page or move its pane. The primary also
- *  shows the tabs its runtime opened before its stored id arrived: the
- *  selection can name that id a beat before the runtime binds it, and a
- *  Browser hidden in that gap would lose its page. Never under a listed
- *  session: a resume selects it a beat before it unbinds the runtime. */
+/** The FOCUSED session's own tabs, pins and its pending runtime tabs. */
 export const $visiblePreviewTabs = computed(
-  [
-    $previewTabs,
-    $visibleChatSessions,
-    $rotatedSessionIds,
-    $pendingRuntimeByTab,
-    $activeSessionId,
-    $primarySelectionIsListed
-  ],
+  [$previewTabs, $focusedStoredSessionId, $rotatedSessionIds, $pendingRuntimeByTab, $activeSessionId, $focusedSessionIsTile, $selectionIsListed],
+  (tabs, sessionId, rotated, pending, activeRuntime, focusedIsTile, selectionIsListed) =>
+    tabs.filter(tab =>
+      drawerShowsTab(tab, { activeRuntime, focusedIsTile, pending, rotated, selectionIsListed, sessionId })
+    )
+)
+
+// Last emitted list: a layout edit must not re-mount a preview.
+let shownMountedPreviewTabs: PreviewTab[] = []
+
+/** Every chat on screen's tabs, kept mounted across split focus changes. */
+export const $mountedPreviewTabs = computed(
+  [$previewTabs, $visibleChatSessions, $rotatedSessionIds, $pendingRuntimeByTab, $activeSessionId, $primarySelectionIsListed],
   (tabs, visibleChats, rotated, pending, activeRuntime, primarySelectionIsListed) => {
     const next = tabs.filter(tab =>
-      drawerShowsTab(tab, {
+      drawerShowsTabAcrossChats(tab, {
         activeRuntime,
         pending,
         primarySelectionIsListed,
@@ -483,11 +478,14 @@ export const $visiblePreviewTabs = computed(
       })
     )
 
-    if (next.length === shownPreviewTabs.length && next.every((tab, index) => tab === shownPreviewTabs[index])) {
-      return shownPreviewTabs
+    if (
+      next.length === shownMountedPreviewTabs.length &&
+      next.every((tab, index) => tab === shownMountedPreviewTabs[index])
+    ) {
+      return shownMountedPreviewTabs
     }
 
-    shownPreviewTabs = next
+    shownMountedPreviewTabs = next
 
     return next
   }
@@ -629,29 +627,32 @@ export function previewTabOwnerProfile(tabId: string | null | undefined): string
 }
 
 $rightRailActiveTabId.listen(tabId => {
-  const sessionId = $focusedStoredSessionId.get()
+  const tab = tabId ? $mountedPreviewTabs.get().find(item => item.id === tabId) : undefined
 
-  if (tabId && $visiblePreviewTabs.get().some(tab => tab.id === tabId)) {
-    rememberActiveTab(sessionId, tabId)
+  if (tab) {
+    rememberActiveTab((!tab.pinned && tab.sessionId) || $focusedStoredSessionId.get(), tab.id)
   }
 })
 
-/** The tab the focused session's drawer should front: the current selection
- *  when it is visible, else the one this session last had in front, else its
- *  first tab. */
+/** What the focused drawer fronts; a tab `reveal()` cannot show is skipped. */
 export function preferredVisibleTabId(): RightRailTabId | null {
-  const visible = $visiblePreviewTabs.get()
-  const isVisible = (id: null | RightRailTabId | undefined) => Boolean(id && visible.some(tab => tab.id === id))
+  const frontable = $visiblePreviewTabs.get().filter(
+    tab => !$poppedBrowserTabIds.get().has(tab.id) && !$hiddenTreePanes.get().has(`${PREVIEW_TILE_PREFIX}:${tab.id}`)
+  )
   const active = $rightRailActiveTabId.get()
 
-  if (isVisible(active)) {
+  if (active && frontable.some(tab => tab.id === active)) {
     return active
   }
 
   const key = currentSessionId($focusedStoredSessionId.get())
   const remembered = key ? activeTabBySession.get(key) : undefined
 
-  return isVisible(remembered) ? remembered! : (visible[0]?.id ?? null)
+  if (remembered && frontable.some(tab => tab.id === remembered)) {
+    return remembered
+  }
+
+  return frontable[0]?.id ?? null
 }
 
 /** A fresh draft has no session yet, so tabs opened there are ownerless (the
@@ -935,10 +936,8 @@ export function markBrowserTabPopped(tabId: string, popped: boolean) {
   $poppedBrowserTabIds.set(next)
 }
 
-/** The FOCUSED session's tabs that still belong in the docked layout tree —
- *  the layout-tree mirror renders only these (#73890): switching sessions
- *  swaps the drawer, and a popped-out Browser pane stays out. */
-export const $dockedVisiblePreviewTabs = computed([$visiblePreviewTabs, $poppedBrowserTabIds], (tabs, popped) =>
+/** Mounted tabs that stay in the docked tree (a popped-out Browser leaves it). */
+export const $dockedVisiblePreviewTabs = computed([$mountedPreviewTabs, $poppedBrowserTabIds], (tabs, popped) =>
   popped.size === 0 ? tabs : tabs.filter(tab => !popped.has(tab.id))
 )
 
@@ -1661,11 +1660,11 @@ export function markPreviewTabMissing(tabIdOrUrl: string) {
  *  browser open it lands on `about:blank`, where the pane's empty state
  *  invites an address. */
 export function openBrowserTab() {
-  const tabs = previewTabsFor()
-  const current = tabs.find(tab => tab.id === browserTabId(tabs))
+  const current = browserTabFor($visiblePreviewTabs.get(), $rightRailActiveTabId.get())
 
   recordFeatureUse('browser_pane')
-  openPreview(current?.target ?? blankPage())
+  // A pending runtime's Browser reopens as the draft's own, never a duplicate.
+  openPreview(current?.target ?? blankPage(), current && current.sessionId == null && $pendingRuntimeByTab.get().has(current.id) ? null : undefined)
 }
 
 /** ⌘⇧L is a TOGGLE: show the Browser when it's away, fold it away when it's
@@ -1675,7 +1674,7 @@ export function openBrowserTab() {
  *  preview-tile pane the layout tree keeps is actually visible, i.e. not
  *  dismissed/hidden/minimized AND holding its zone's active slot. */
 export function toggleBrowserTab() {
-  const id = browserTabId(previewTabsFor())
+  const id = browserTabFor($visiblePreviewTabs.get(), $rightRailActiveTabId.get())?.id ?? mintBrowserTabId()
 
   if (isPaneVisible(`${PREVIEW_TILE_PREFIX}:${id}`)) {
     dismissTreePane(`${PREVIEW_TILE_PREFIX}:${id}`)
