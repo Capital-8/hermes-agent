@@ -659,6 +659,16 @@ def _run_preflight_passes(
     if _project_before_summary(agent, out, _compressor, _preflight_tokens, effective_task_id, plugin_user_context):
         _clear_overflow_warn(agent)
         return
+    # A large new message can skip the preparation band just like a tool result.
+    # Don't speculate on context that will be injected after this estimate.
+    if (
+        getattr(agent, "_request_pressure_anchored", False)
+        and not plugin_user_context
+        and not getattr(agent, "_memory_manager", None)
+        and defer_for_running_prepared(agent, out.messages, _preflight_tokens, jump_origin="turn-start")
+    ):
+        _clear_overflow_warn(agent)
+        return
     out.compressed = True
     # Compression is actually running — reset the dedup so a future blocked turn can
     # warn again.
@@ -1254,7 +1264,7 @@ def compress_after_tool_results(
             return _verdict(False)
         # Only a real tool-result jump that local projection couldn't absorb needs a new worker.
         if _anchored is not None and not turn_compaction_guard.paused and defer_for_running_prepared(
-            agent, messages, _real_tokens, start_after_jump=True,
+            agent, messages, _real_tokens, jump_origin="post-tool",
         ):
             return _verdict(False)
         agent._deferred_prepared_pass = None

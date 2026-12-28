@@ -99,7 +99,7 @@ def _new_real_agent(
     return agent, cc
 
 
-def _seed_running_worker(agent, cc, base_msgs: list[dict], *, prompt_tokens: int):
+def _seed_running_worker(agent, cc, base_msgs: list[dict], *, prompt_tokens: int, missed_band: bool = False):
     worker_started = threading.Event()
     allow_finish = threading.Event()
     summaries: list[bool] = []
@@ -113,9 +113,10 @@ def _seed_running_worker(agent, cc, base_msgs: list[dict], *, prompt_tokens: int
         return cc._with_summary_prefix(f"REAL-PREPARED-SUMMARY({len(turns)})")
 
     cc._generate_summary = summarise
-    agent.client.chat.completions.create.side_effect = [
-        _loop_response(prompt_tokens=prompt_tokens, content="turn0-done"),
-    ]
+    seed = _loop_response(prompt_tokens=prompt_tokens, content="turn0-done")
+    if missed_band:
+        seed.usage.prompt_tokens_details = SimpleNamespace(cached_tokens=prompt_tokens - 100)
+    agent.client.chat.completions.create.side_effect = [seed]
     with (
         patch.object(agent, "_persist_session"),
         patch.object(agent, "_save_trajectory"),
@@ -123,8 +124,11 @@ def _seed_running_worker(agent, cc, base_msgs: list[dict], *, prompt_tokens: int
     ):
         res0 = agent.run_conversation("turn 0 seed", conversation_history=base_msgs[1:])
     assert res0["completed"]
-    assert worker_started.wait(timeout=5.0), "production compaction-prepare worker never started"
-    assert cc.prepared_compaction._pending is not None
+    if missed_band:
+        assert cc.prepared_compaction._pending is None and not summaries
+    else:
+        assert worker_started.wait(timeout=5.0), "production compaction-prepare worker never started"
+        assert cc.prepared_compaction._pending is not None
     return res0, allow_finish, summaries
 
 
@@ -169,7 +173,8 @@ def _make_pending(
     return pending, thread
 
 
-def test_real_agent_matching_turn_bypasses_and_next_turn_adopts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("missed_band", [False, True])
+def test_real_agent_matching_turn_bypasses_and_next_turn_adopts(tmp_path, monkeypatch, missed_band):
     """Real AIAgent + real PreparedCompaction worker: fitting Turn 1 reaches provider while
     worker is still blocked; Turn 2 splices the ready summary with zero duplicate billing."""
     base_msgs = _messages(24)
@@ -177,7 +182,12 @@ def test_real_agent_matching_turn_bypasses_and_next_turn_adopts(tmp_path, monkey
     agent, cc = _new_real_agent(
         tmp_path, monkeypatch, context_length=threshold * 3, threshold_tokens=threshold, max_tokens=1024,
     )
-    res0, allow_finish, summaries = _seed_running_worker(agent, cc, base_msgs, prompt_tokens=threshold + 200)
+    if missed_band:
+        monkeypatch.setattr("agent.prompt_cache_clock.cache_certainly_warm", lambda *_a, **_kw: True)
+    res0, allow_finish, summaries = _seed_running_worker(
+        agent, cc, base_msgs, prompt_tokens=int(threshold * 0.87) if missed_band else threshold + 200,
+        missed_band=missed_band,
+    )
 
     t1_seen: dict[str, bool] = {}
 
@@ -198,7 +208,7 @@ def test_real_agent_matching_turn_bypasses_and_next_turn_adopts(tmp_path, monkey
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
         ):
-            res1 = agent.run_conversation("turn 1 fits " + ("payload " * 1200), conversation_history=res0["messages"])
+            res1 = agent.run_conversation("turn 1 fits " + ("payload " * (600 if missed_band else 1200)), conversation_history=res0["messages"])
         assert res1["completed"]
         assert t1_seen["worker_still_blocked"] is True
         assert t1_seen["has_summary"] is False

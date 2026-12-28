@@ -743,7 +743,7 @@ working set larger than the whole window is not solved by the pause.
 
 ### Prepared compaction
 
-When a tool result jumps from below the preparation band across the trigger and local offload
+When a new message or tool result jumps from below the preparation band across the trigger and local offload
 cannot make the request fit below the trigger, Hermes can start the summary immediately and
 continue with the original context while it runs. To start a new background pass, Hermes
 requires a warm cache and a reported cache read covering at least 75% of the estimated next

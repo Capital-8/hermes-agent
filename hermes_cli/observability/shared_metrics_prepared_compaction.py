@@ -19,7 +19,7 @@ PREPARED_COMPACTION_EVENTS = frozenset({
     "auto_disabled", "compaction_failed", "discarded", "internal_error", "pass_cancelled", "pass_completed",
     "pass_failed", "pass_started", "saved", "skipped_busy", "used",
 })
-PREPARED_COMPACTION_ORIGINS = frozenset({"none", "restored", "tool_batch", "turn_end"})
+PREPARED_COMPACTION_ORIGINS = frozenset({"none", "restored", "tool_batch", "turn_end", "turn_start"})
 PREPARED_COMPACTION_REASONS = frozenset({
     "agent_released", "aux_fallback_main", "chat_closed", "compaction_aborted", "fresh_required", "head_moved",
     "host_cancelled", "none", "other_session", "pass_failed_while_waiting", "provider_context", "rewound",

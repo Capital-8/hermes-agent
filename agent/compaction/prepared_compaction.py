@@ -60,7 +60,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 
 from agent.compaction.conversation_compression_deadline import CompressionClock, request_exceeds_model_window
 from agent.model_metadata import estimate_messages_tokens_rough
@@ -227,8 +227,8 @@ def _next_output_reserve(agent: Any) -> Optional[int]:
     return reserve if noted_for == _output_cap_inputs(agent) else None
 
 
-def _allow_tool_jump(agent: Any, compressor: Any, pressure: int) -> bool:
-    """The last accepted prompt predates this tool result. A cache clock alone cannot prove coverage."""
+def _allow_threshold_jump(agent: Any, compressor: Any, pressure: int) -> bool:
+    """The last accepted prompt predates the new input. A cache clock alone cannot prove coverage."""
     from agent.prompt_cache_clock import cache_certainly_warm, cache_window
 
     if (getattr(agent, "compression_checkpoint_required", False) or getattr(agent, "_interrupt_requested", False)
@@ -255,7 +255,7 @@ def defer_for_running_prepared(
     request_tokens: Any,
     *,
     provider_overflow: bool = False,
-    start_after_jump: bool = False,
+    jump_origin: Optional[Literal["turn-start", "post-tool"]] = None,
 ) -> bool:
     """Defer synchronous compression wait when a matching prepared pass is still running
     and the request fits the model window (reusing ``request_exceeds_model_window`` and
@@ -265,7 +265,7 @@ def defer_for_running_prepared(
         return False
     compressor = getattr(agent, "context_compressor", None)
     prepared = getattr(compressor, "prepared_compaction", None)
-    if not isinstance(prepared, PreparedCompaction) or (not start_after_jump and not prepared.has_running_pass()):
+    if not isinstance(prepared, PreparedCompaction) or (jump_origin is None and not prepared.has_running_pass()):
         return False
     session_id = getattr(compressor, "_session_id", None) or getattr(agent, "session_id", None)
     if not isinstance(session_id, str) or not session_id:
@@ -279,10 +279,10 @@ def defer_for_running_prepared(
         or request_exceeds_model_window(agent, request_tokens + reserve) is not False
     ):
         return False
-    if start_after_jump:
-        if not _allow_tool_jump(agent, compressor, request_tokens):
+    if jump_origin is not None:
+        if not _allow_threshold_jump(agent, compressor, request_tokens):
             return False
-        if maybe_prepare(agent, messages, origin="post-tool") is None:
+        if maybe_prepare(agent, messages, origin=jump_origin) is None:
             return False
     plan_fn = getattr(compressor, "_plan_compaction_window", None)
     if callable(plan_fn):
@@ -735,7 +735,7 @@ class PreparedCompaction:
         tokens = compressor.last_prompt_tokens
         band_floor = int(compressor.threshold_tokens * (1 - PREPARE_BAND_RATIO))
         # A due pass only fills a missed band; never relaunch work declined inside it.
-        if tokens <= 0 or compressor.threshold_tokens <= 0 or (tokens < band_floor) != (origin == "post-tool"):
+        if tokens <= 0 or compressor.threshold_tokens <= 0 or (tokens < band_floor) != (origin in ("post-tool", "turn-start")):
             return True
         now = time.monotonic()
         return now < compressor._summary_failure_cooldown_until or now < self._retry_after
