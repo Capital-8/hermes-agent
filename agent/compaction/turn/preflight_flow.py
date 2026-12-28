@@ -546,7 +546,8 @@ def _preflight_compression(
         if isinstance(_snapshot_val, int) and not isinstance(_snapshot_val, bool):
             agent._turn_preflight_display_snapshot = _snapshot_val
     # An anchored figure is real usage + delta: never deferred.
-    _preflight_deferred = not getattr(agent, "_request_pressure_anchored", False) and getattr(
+    anchored = getattr(agent, "_request_pressure_anchored", False)
+    _preflight_deferred = not anchored and getattr(
         _compressor, "should_defer_preflight_to_real_usage", lambda _tokens: False
     )(_preflight_tokens)
     _codex_native_auto = _codex_native_auto_compaction(agent)
@@ -607,7 +608,7 @@ def _preflight_compression(
     if _should_compress_now:
         _run_preflight_passes(
             agent, out, _compressor, _preflight_tokens, system_message, effective_task_id,
-            plugin_user_context=plugin_user_context,
+            plugin_user_context=plugin_user_context, anchored=anchored,
         )
     elif _compress_block_reason:
         # Over threshold but compression blocked: surface a deduped warning so the
@@ -634,6 +635,7 @@ def _preflight_compression(
 def _run_preflight_passes(
     agent: Any, out: CompactionOutcome, _compressor: Any, _preflight_tokens: int,
     system_message: Optional[str], effective_task_id: str, *, plugin_user_context: str = "",
+    anchored: bool = False,
 ) -> None:
     """Threshold-triggered preflight passes (honor ``compression.max_attempts`` like
     the loop's sites, default 3), after the recoverable projection when it alone fits."""
@@ -662,9 +664,7 @@ def _run_preflight_passes(
     # A large new message can skip the preparation band just like a tool result.
     # Don't speculate on context that will be injected after this estimate.
     if (
-        getattr(agent, "_request_pressure_anchored", False)
-        and not plugin_user_context
-        and not getattr(agent, "_memory_manager", None)
+        anchored and not plugin_user_context and not agent._memory_manager
         and defer_for_running_prepared(agent, out.messages, _preflight_tokens, jump_origin="turn-start")
     ):
         _clear_overflow_warn(agent)

@@ -29,6 +29,13 @@ SCHEMA_PATH = (
 RESOURCE = {"architecture": "x86_64", "hermes_version": "test", "install_method": "git", "os_family": "linux"}
 
 
+def test_export_schema_accepts_all_prepared_compaction_origins():
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    counter = schema["$defs"]["prepared_compaction_counter"]
+    dimensions = counter["properties"]["dimensions"]["properties"]
+    assert contract.PREPARED_COMPACTION_DIMENSIONS["origin"] <= set(dimensions["origin"]["enum"])
+
+
 def test_snapshot_reports_prepare_ahead_and_older_snapshots_still_package(tmp_path, monkeypatch):
     jsonschema = pytest.importorskip("jsonschema")
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))

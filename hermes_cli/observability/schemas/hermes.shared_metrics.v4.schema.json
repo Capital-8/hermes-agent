@@ -6598,7 +6598,8 @@
                 "none",
                 "restored",
                 "tool_batch",
-                "turn_end"
+                "turn_end",
+                "turn_start"
               ]
             },
             "reason": {
