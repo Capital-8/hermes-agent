@@ -85,7 +85,7 @@ import { PortalSafetySettings } from './portal-safety-fields'
 import { EmptyState, ListRow, SettingsContent, SettingsSkeleton, ToggleRow } from './primitives'
 import { SettingsProfileScope, useSettingsOwner, useSettingsRequestScope } from './profile-scope'
 import { QuickEntrySettings } from './quick-entry-settings'
-import { useRareFields } from './rare-fields'
+import { backendImageField, useRareFields } from './rare-fields'
 import { RareFieldsNote } from './rare-fields-note'
 import { SettingsCard, SettingsOverview } from './settings-card'
 import { NATIVE_CONTROL_OFFERED, SETTING_IDS, settingElementId } from './settings-manifest'
@@ -247,7 +247,6 @@ function useConfigPageFields({
   agentModel,
   compactAgent,
   config,
-  portalSafety,
   scope,
   sectionFields = [],
   subpage,
@@ -258,8 +257,6 @@ function useConfigPageFields({
   agentModel?: boolean
   compactAgent?: boolean
   config: HermesConfigRecord | null
-  /** The redesign's Safety is one page over all its subpages. */
-  portalSafety: boolean
   scope: ProfileScope | undefined
   sectionFields?: [string, ConfigFieldSchema][]
   subpage?: string
@@ -267,7 +264,6 @@ function useConfigPageFields({
 }) {
   const owner = useSettingsOwner()
   const activeConnection = useStore($activeConnectionId)
-  const wholeSection = agentModel || portalSafety || subpage === undefined
 
   return useRareFields({
     config,
@@ -276,11 +272,11 @@ function useConfigPageFields({
     fields: sectionFields.filter(([key]) =>
       compactAgent
         ? agentPageShowsField(activeSectionId, key)
-        : wholeSection || configSubpageForField(activeSectionId, key) === subpage
+        : agentModel || subpage === undefined || configSubpageForField(activeSectionId, key) === subpage
     ),
     scope,
     // Only the global pages with tabs have siblings to drop.
-    sectionFields: agentLayout || owner || portalSafety ? undefined : sectionFields,
+    sectionFields: agentLayout || owner ? undefined : sectionFields,
     sectionId: activeSectionId,
     subpage,
     target
@@ -835,7 +831,6 @@ function ConfigSettingsInner({
     agentModel,
     compactAgent,
     config,
-    portalSafety,
     sectionFields: sectionFields.get(activeSectionId),
     subpage,
     target: searchParams.get('field'),
@@ -967,19 +962,15 @@ function ConfigSettingsInner({
     )
   }
 
-  const rareNote = <RareFieldsNote count={rare.hiddenCount} />
   const visibleFields = filterConfigVisibleFields(activeSectionId, fields, config, agentModel, unifiedGlobalModel)
   if (portalSafety) {
     return renderPage(
-      <>
-        <PortalSafetySettings
-          config={config}
-          fields={fields}
-          onChange={updateConfig}
-          usageStats={showSharedMetrics}
-        />
-        {rareNote}
-      </>
+      <PortalSafetySettings
+        config={config}
+        fields={sectionFields.get('safety')}
+        onChange={updateConfig}
+        usageStats={showSharedMetrics}
+      />
     )
   }
 
@@ -1103,6 +1094,7 @@ function ConfigSettingsInner({
       <AgentConfigFields
         // The provider status card is reference, not a primary control: it files under Advanced.
         advancedExtra={activeSectionId === 'memory' ? memoryLayers : undefined}
+        backendImage={backendImageField(config)}
         fields={list}
         renderField={renderField}
         sectionId={activeSectionId}
@@ -1147,7 +1139,7 @@ function ConfigSettingsInner({
       />
       {activeSectionId === 'voice' && !compactAgent ? <VoiceDesktopRows subpage={subpage} /> : null}
       {showEmptyState ? <EmptyState description={c.emptyDesc} title={c.emptyTitle} /> : renderFields(trailingFields)}
-      {rareNote}
+      <RareFieldsNote count={rare.hiddenCount} />
     </>
   )
 
