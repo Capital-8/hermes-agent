@@ -25,7 +25,7 @@ import { $activeGatewayProfile, $newChatRoute, $profiles } from '@/store/profile
 import { knownSessionOwner } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
 import { $sessionTiles } from '@/store/session-states'
-import { claimSimplifiedNewSession } from '@/store/simplified-new-session'
+import { $newSessionAgent, claimSimplifiedNewSession } from '@/store/simplified-new-session'
 
 import { agentMachine } from '../../agent-settings/landing'
 import { type NewSessionSplitHandler, startNewSessionDrag } from '../new-session-drag'
@@ -160,6 +160,12 @@ export function SimplifiedNewSession({
   // The button's own target: the agent of the chat being viewed (so, after a pick, the agent just
   // used), else the most recently used one.
   const selected = agents.find(agent => agentKey(agent) === viewedAgent) ?? ranked[0]
+
+  useEffect(() => {
+    $newSessionAgent.set(selected ?? null)
+
+    return () => $newSessionAgent.set(null)
+  }, [selected])
 
   const targetLabel = selected ? qualifiedAgentLabel(selected.label, selected.gateway) : c.newSessionIn
 
