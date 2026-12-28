@@ -58,7 +58,7 @@ def test_rest_projection_hides_untyped_gateway_notices_and_keeps_typed_ones():
 
 
 def test_rest_projection_still_projects_compaction_summaries():
-    from agent.context_compressor import COMPRESSED_SUMMARY_METADATA_KEY
+    from agent.compaction.context_compressor import COMPRESSED_SUMMARY_METADATA_KEY
 
     summary = {
         "role": "user",

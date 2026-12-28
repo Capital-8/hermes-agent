@@ -244,4 +244,7 @@ MOVES: dict[str, str] = {
     "agent.compaction.conversation_compression_codex": "agent.compaction.modes.native",
     # The flat path v0.21.6..canary.20261226T064437Z-v1.1.1 shipped for the Codex app-server route.
     "agent.conversation_compression_codex": "agent.compaction.modes.native",
+    # The default context engine, at a path no release or canary shipped. Every release imports the flat path
+    # inside functions and pinned catalog plugins subclass ContextCompressor from it (required_names.py pins it).
+    "agent.context_compressor": "agent.compaction.context_compressor",
 }

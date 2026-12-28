@@ -719,7 +719,7 @@ def _readback_archive_path(tool_name: str, tool_args: str) -> str | None:
         return None
     from pathlib import Path, PurePath
 
-    from agent.context_compressor import _json_dict
+    from agent.compaction.context_compressor import _json_dict
     from hermes_constants import display_hermes_home, get_hermes_home
 
     path = _json_dict(tool_args).get("path")
@@ -742,7 +742,7 @@ def _calls_for_rows(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
     """``(tool_name, raw_arguments)`` of the call each row answers, by row index: the nearest PRECEDING assistant
     call with that id. A resumed history can repeat an id, and a whole-transcript map would hand an older result a
     later call's arguments (a later archive read-back would then skip saving that result's own original)."""
-    from agent.context_compressor import _tc_get
+    from agent.compaction.context_compressor import _tc_get
 
     seen: dict[str, tuple[str, str]] = {}
     out: list[tuple[str, str]] = []

@@ -924,7 +924,7 @@ def _relief_before_summary(
 
 def _compressor_window_budget(compressor: Any) -> tuple[int, int]:
     """Read ``(threshold, context_length)`` from ``CompactionPolicy`` on ``ContextCompressor``, else fallback attrs."""
-    from agent.context_compressor import ContextCompressor
+    from agent.compaction.context_compressor import ContextCompressor
     if isinstance(compressor, ContextCompressor):
         pol = compressor.policy
         return pol.threshold, pol.context_length
