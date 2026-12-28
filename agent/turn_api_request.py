@@ -282,15 +282,21 @@ def deferred_request_fits(agent: Any, payload: Any, pressure: int) -> bool:
     land) replaces same-named top-level keys on the wire, including ``messages``/``tools`` and the
     output cap. ``pressure`` is a floor under the wire estimate. Only this payload's own cap is
     reserved; an uncapped route reserves nothing, never a reservation recorded for an earlier route."""
+    if not isinstance(payload, dict):
+        return False
+    return deferred_input_fits(agent, sent_body(payload), pressure, _output_reserve(agent, payload))
+
+
+def deferred_input_fits(agent: Any, body: dict[str, Any], pressure: int, reserve: int) -> bool:
+    """Use the larger of measured pressure and serialized inputs, both before scheduling and before send."""
     from agent.chat_completion_helpers import estimate_request_context_tokens
     from agent.compaction.conversation_compression_deadline import request_exceeds_model_window
 
-    if not isinstance(payload, dict) or type(pressure) is not int or pressure < 0:
+    if type(pressure) is not int or pressure < 0:
         return False
-    body = sent_body(payload)
     wire = estimate_request_context_tokens([body[key] for key in _INPUT_KEYS if key in body])
     return wire > 0 and request_exceeds_model_window(
-        agent, max(pressure, wire) + _output_reserve(agent, payload)
+        agent, max(pressure, wire) + reserve
     ) is False
 
 

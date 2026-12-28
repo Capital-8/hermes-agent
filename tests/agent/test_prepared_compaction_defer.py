@@ -173,6 +173,43 @@ def _make_pending(
     return pending, thread
 
 
+def test_large_paste_with_tools_compacts_inline_when_only_anchor_fits(tmp_path, monkeypatch):
+    base = _messages(24)
+    threshold = int(estimate_messages_tokens_rough(base) * 1.08)
+    agent, cc = _new_real_agent(
+        tmp_path, monkeypatch, context_length=threshold + 1650, threshold_tokens=threshold,
+    )
+    monkeypatch.setattr(agent, "_build_system_prompt", lambda *_a, **_kw: "You are helpful.")
+    agent.tools = [
+        {"type": "function", "function": {"name": f"search_{i}", "description": "search " * 22,
+                                          "parameters": {"type": "object", "properties": {}}}}
+        for i in range(15)
+    ]
+    monkeypatch.setattr("agent.prompt_cache_clock.cache_certainly_warm", lambda *_a, **_kw: True)
+    monkeypatch.setattr("tools.schemas.get_tool_definitions", lambda *_a, **_kw: agent.tools)
+    seed, release, summaries = _seed_running_worker(
+        agent, cc, base, prompt_tokens=int(threshold * 0.87), missed_band=True,
+    )
+    provider = agent.client.chat.completions.create
+    assert len(provider.call_args.kwargs.get("tools", [])) == 15
+    provider.reset_mock()
+    provider.side_effect = [_loop_response(prompt_tokens=3000, content="turn1-done")]
+    try:
+        with (
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("turn 1 fits " + "payload " * 600, conversation_history=seed["messages"])
+        assert result["completed"], result.get("final_response")
+        assert summaries == [False]
+        provider.assert_called_once()
+        assert len(provider.call_args.kwargs["tools"]) == 15
+        assert "payload " * 599 in str(provider.call_args.kwargs["messages"])
+    finally:
+        release.set()
+
+
 @pytest.mark.parametrize("missed_band", [False, True])
 def test_real_agent_matching_turn_bypasses_and_next_turn_adopts(tmp_path, monkeypatch, missed_band):
     """Real AIAgent + real PreparedCompaction worker: fitting Turn 1 reaches provider while
@@ -461,13 +498,22 @@ def test_tool_jump_prepares_only_after_local_relief_and_with_headroom(tmp_path, 
         wait_until(lambda: cc.prepared_compaction._pending is None, what="jump worker cleanup")
 
 
-def test_post_tool_path_defers_when_matching_pass_running(tmp_path, monkeypatch):
+@pytest.mark.parametrize("overflow", [None, "system", "prefill", "ephemeral"])
+def test_post_tool_path_defers_when_matching_pass_running(tmp_path, monkeypatch, overflow):
     """compress_after_tool_results defers synchronous compression while a matching pass runs."""
     base_msgs = _messages(24)
     threshold = int(estimate_messages_tokens_rough(base_msgs) * 0.9)
     agent, cc = _new_real_agent(
         tmp_path, monkeypatch, context_length=threshold * 3, threshold_tokens=threshold, max_tokens=1024,
     )
+    # Isolate scheduling from local projection, which can independently avoid a summary.
+    monkeypatch.setattr("agent.compaction.turn.preflight_flow._project_instead_of_summary",
+                        lambda _agent, _cc, messages, *_a, **_kw: messages)
+    large = "context " * 4500
+    if overflow == "prefill":
+        agent.prefill_messages = [{"role": "user", "content": large}]
+    if overflow == "ephemeral":
+        agent.ephemeral_system_prompt = large
     cc._session_id = "sess-pt"
     agent.session_id = "sess-pt"
     note_output_reserve(agent, 1024)
@@ -491,7 +537,7 @@ def test_post_tool_path_defers_when_matching_pass_running(tmp_path, monkeypatch)
                 messages=list(base_msgs),
                 system_message="You are helpful.",
                 user_message="run tool",
-                active_system_prompt="You are helpful.",
+                active_system_prompt=large if overflow == "system" else "You are helpful.",
                 conversation_history=list(base_msgs),
                 compression_attempts=0,
                 max_compression_attempts=3,
@@ -501,10 +547,9 @@ def test_post_tool_path_defers_when_matching_pass_running(tmp_path, monkeypatch)
                 effective_task_id="t1", turn_compaction_guard=TurnCompactionGuard(),
             )
         assert not verdict.end_turn
-        assert verdict.compression_attempts == 0
-        assert compress_calls == 0
+        assert verdict.compression_attempts == compress_calls == int(overflow is not None)
         assert len(verdict.messages) == len(base_msgs)
-        assert is_deferred_prepared_active(agent)
+        assert is_deferred_prepared_active(agent) is (overflow is None)
         warn_blocked.assert_not_called()
         proactive_prune.assert_not_called()
     finally:

@@ -62,7 +62,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal, Optional
 
-from agent.compaction.conversation_compression_deadline import CompressionClock, request_exceeds_model_window
+from agent.compaction.conversation_compression_deadline import CompressionClock
 from agent.model_metadata import estimate_messages_tokens_rough
 from agent.compaction.native_compaction import native_compaction_enabled
 from persistence.core.errors import PersistenceError
@@ -255,6 +255,7 @@ def defer_for_running_prepared(
     request_tokens: Any,
     *,
     provider_overflow: bool = False,
+    active_system_prompt: Optional[str] = None,
     jump_origin: Optional[Literal["turn-start", "post-tool"]] = None,
 ) -> bool:
     """Defer synchronous compression wait when a matching prepared pass is still running
@@ -271,13 +272,19 @@ def defer_for_running_prepared(
     if not isinstance(session_id, str) or not session_id:
         return False
     reserve = _next_output_reserve(agent)
-    if (
-        reserve is None
-        or isinstance(request_tokens, bool)
-        or not isinstance(request_tokens, int)
-        or request_tokens < 0
-        or request_exceeds_model_window(agent, request_tokens + reserve) is not False
-    ):
+    if reserve is None:
+        return False
+    from agent.turn_api_request import deferred_input_fits
+    from agent.turn_context import effective_system_prompt
+    from agent.turn_surface_tools import request_tools
+
+    # Price known inputs without running request hooks or touching the transcript.
+    # The final guard still sees route conversions, overrides and middleware.
+    system = effective_system_prompt(agent, active_system_prompt)
+    prefix = [{"role": "system", "content": system}] if system else []
+    body = {"messages": [*prefix, *(agent.prefill_messages or ()), *messages],
+            "tools": request_tools(agent, agent.tools)}
+    if not deferred_input_fits(agent, body, request_tokens, reserve):
         return False
     if jump_origin is not None:
         if not _allow_threshold_jump(agent, compressor, request_tokens):

@@ -647,7 +647,9 @@ def _run_preflight_passes(
     from agent.turn_interrupt_exit import is_interrupt_requested
     from agent import turn_context as _tc
 
-    if defer_for_running_prepared(agent, out.messages, _preflight_tokens):
+    if defer_for_running_prepared(
+        agent, out.messages, _preflight_tokens, active_system_prompt=out.active_system_prompt,
+    ):
         _turn_context_logger.info(
             "Preflight compression deferred: matching prepared pass still running and request fits "
             "(~%s tokens, ctx %s, session %s)",
@@ -665,7 +667,10 @@ def _run_preflight_passes(
     # Don't speculate on context that will be injected after this estimate.
     if (
         anchored and not plugin_user_context and not agent._memory_manager
-        and defer_for_running_prepared(agent, out.messages, _preflight_tokens, jump_origin="turn-start")
+        and defer_for_running_prepared(
+            agent, out.messages, _preflight_tokens, active_system_prompt=out.active_system_prompt,
+            jump_origin="turn-start",
+        )
     ):
         _clear_overflow_warn(agent)
         return
@@ -1007,7 +1012,8 @@ def run_preflight_compression(
             else compressor.should_compress(request_pressure_tokens)
         )
         and not defer_for_running_prepared(
-            agent, v.messages, request_pressure_tokens, provider_overflow=provider_overflow_preflight
+            agent, v.messages, request_pressure_tokens, provider_overflow=provider_overflow_preflight,
+            active_system_prompt=v.active_system_prompt,
         )
     ):
         _pre_action = _relief_before_summary(
@@ -1251,7 +1257,7 @@ def compress_after_tool_results(
         and not turn_compaction_guard.admits_skip(agent, _real_tokens)
         and _compressor.should_compress(_real_tokens)
     ):
-        if defer_for_running_prepared(agent, messages, _real_tokens):
+        if defer_for_running_prepared(agent, messages, _real_tokens, active_system_prompt=active_system_prompt):
             return _verdict(False)
         _projected = _project_instead_of_summary(
             agent, _compressor, messages, active_system_prompt, current_turn_user_idx, effective_task_id,
@@ -1264,7 +1270,7 @@ def compress_after_tool_results(
             return _verdict(False)
         # Only a real tool-result jump that local projection couldn't absorb needs a new worker.
         if _anchored is not None and not turn_compaction_guard.paused and defer_for_running_prepared(
-            agent, messages, _real_tokens, jump_origin="post-tool",
+            agent, messages, _real_tokens, active_system_prompt=active_system_prompt, jump_origin="post-tool",
         ):
             return _verdict(False)
         agent._deferred_prepared_pass = None
