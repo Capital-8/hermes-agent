@@ -6,7 +6,9 @@ drain at the next claim boundary, when nothing is executing. The running turn ke
 A level rides in the same slot beside the model pick and commits first, as ``apply_pending_reasoning``
 runs before a model pick: a level picked with a later model pick wins, a later level replaces it.
 """
+import asyncio
 import logging
+from dataclasses import asdict
 
 from persistence.core.errors import AuthorityRefusal
 
@@ -50,7 +52,7 @@ async def reask_on_attach(authority, ref, live):
         authority._schedule(ref)
 
 
-async def _commit(authority, ref, entry, operation):
+async def _commit(authority, ref, entry, operation, prepare=None):
     """Commit the deferred *entry* as an *operation* mutation. Returns None while a worker still holds
     the transcript (the pick waits for the next boundary), else the mutation's result."""
     from gateway.session_mutations import write_mutation
@@ -64,7 +66,7 @@ async def _commit(authority, ref, entry, operation):
               'expected_revision': row.runtime_revision, 'expected_generation': row.runtime_generation,
               'operation': operation, 'payload': entry['payload']}
     try:
-        return await write_mutation(authority, ref, params, None, principal_id=entry['principal_id'])
+        return await write_mutation(authority, ref, params, None, principal_id=entry['principal_id'], prepare=prepare)
     except MUTATION_GUARD_REFUSALS:
         return None
     except AuthorityRefusal as exc:
@@ -102,9 +104,51 @@ async def _commit_level(authority, ref, raw, pick, live):
     return await runtime.replace_deferred_pick(ref.session_id, stored=raw, pick=pick)
 
 
-async def apply_deferred_pick(authority, ref, live):
-    """Commit a deferred pick. The drain calls this under the claim gate and mutation lock, before
-    claiming, so no turn is running. A pick that no longer resolves is dropped and announced. Its storage
+async def leave_trial(authority, ref, live):
+    """A chat created on the welcome trial becomes an ordinary one on the first route off it (the default its
+    profile names, or an earlier build's pick that still holds): committed before that turn sends anything."""
+    from uuid import uuid4
+    from gateway.config import Platform
+    from gateway.session_local_migration import trial_chat
+    from gateway.session_local_recovery import local_adapter_map
+    from gateway.session_persistence import authority_persistence
+    # The published policy: a chat that follows nothing reads nothing more here.
+    policy = getattr(local_adapter_map(authority).get(Platform.LOCAL), 'policies', {}).get(live.source.chat_id)
+    if policy is None or not policy.follows_profile or not await asyncio.to_thread(
+            trial_chat, authority, ref.session_id, policy):
+        return
+    store = authority_persistence(authority)
+    stored = await store.aio.runtime.deferred_pick(ref.session_id)
+    if stored is not None and 'application_id' in stored.pick:
+        return  # the user's own pick still waits (for its confirmation), and a commit here would drop it
+    owner = await store.aio.bindings.receipt(ref.session_id)
+    result = await _commit(authority, ref, {
+        'principal_id': owner.principal_id, 'application_id': 'leave-trial:' + uuid4().hex,
+        'payload': {'model': policy.model}}, 'model', prepare=_prepare_leave)
+    if result is not None and result.get('status') == 'refused':
+        logger.warning('Session %s could not leave the trial: %s', ref.session_id, result['reason'])
+
+
+async def _prepare_leave(authority, _live, _payload, prepared):
+    from gateway.session_policy import restore_policy
+    from gateway.session_policy_refresh import leave_trial_policy
+    receipt = prepared['snapshot']['receipt']
+    policy = await asyncio.to_thread(
+        leave_trial_policy, authority, receipt['session_id'], restore_policy(receipt['policy']))
+    return {'status': 'noop'} if policy is None else dict(prepared, policy=asdict(policy))
+
+
+async def apply_deferred_pick(authority, ref, live, first=None):
+    """What the session takes on at a turn boundary: a deferred pick, else (with a *first* turn to claim) a
+    trial chat's way off the trial. The drain calls this under the claim gate and mutation lock, before
+    claiming, so no turn is running."""
+    await _apply_pick(authority, ref, live)
+    if first is not None:
+        await leave_trial(authority, ref, live)
+
+
+async def _apply_pick(authority, ref, live):
+    """Commit a deferred pick. A pick that no longer resolves is dropped and announced. Its storage
     steps run on the store's own pool, so the claim never queues behind asyncio.to_thread's shared one."""
     from gateway.session_persistence import authority_persistence
     store = authority_persistence(authority)
