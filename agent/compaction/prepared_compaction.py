@@ -62,7 +62,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal, Optional
 
-from agent.compaction.conversation_compression_deadline import CompressionClock
+from agent.compaction.persistence.locks import CompressionClock
 from agent.model_metadata import estimate_messages_tokens_rough
 from agent.compaction.native_compaction import native_compaction_enabled
 from persistence.core.errors import PersistenceError
