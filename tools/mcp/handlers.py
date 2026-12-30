@@ -27,7 +27,7 @@ from hermes_platform import declaration
 from tools.clean_truncation import truncate_middle
 from tools.registry import invalidate_check_fn_cache, registry, tool_error
 from utils.text import strip_tool_metadata_text, strip_unicode_tags, strip_unicode_tags_deep
-from tools.context import capture_thread_callbacks, current_tool_progress
+from tools.context import capture_thread_callbacks, current_tool_progress, is_interrupted
 from tools.mcp.models import _exc_str, _sanitize_error, call_ended_without_result, exact_mcp_identifier, mcp_field
 from tools.mcp import runtime as _loop
 from tools.mcp.models import (
@@ -43,6 +43,7 @@ from tools.mcp.errors import (
 from tools.mcp.errors import liveness_for
 from tools.mcp.lost_reply import LOST_REPLY_MSG, reply_lost
 from tools.mcp.missing_scope import APPROVAL_PENDING_MSG, missing_scope_message
+from tools.mcp.unsent_calls import RESTART_WAIT_SECONDS, never_sent, wait_for_restart
 from tools.mcp.policy import (
     RetrySafety,
     _RefusedRetry,
@@ -94,6 +95,11 @@ _SESSION_OUTCOME_UNCERTAIN_MSG = (
     "UNKNOWN — the operation may or may not have taken effect server-side. It was NOT automatically retried to "
     "avoid a duplicate side effect. The connection has {state}. Verify whether the operation took effect (e.g. "
     "with a read-only tool) before re-invoking it.")
+
+
+_NOT_SENT_MSG = (
+    "MCP server '{s}' is not accepting connections, so this call was never sent and nothing ran there. Hermes "
+    "waited {t:.0f}s for it to come back. Do NOT retry immediately; ask the user to check that the server is running.")
 
 
 def _acquire_call_server(server_name: str, tool_timeout: float):
@@ -315,6 +321,38 @@ def _handle_session_expired_and_retry(server_name: str, exc: BaseException, retr
                        "falling through to error response.", server_name)
         return None
     return _retry_once(server_name, retry_call, op_description, "session reconnect", tool_name=tool_name)
+
+
+def _handle_refused_connect(server_name: str, _exc: BaseException, _retry_call, op_description: str, *, statuses: dict,
+                            request: dict, deadline: float, send: Callable[[float], str], sent_recoverers: tuple,
+                            tool_name: str):
+    """Wait out a restarting HTTP server, then send the call; None unless the transport saw that no connection was
+    ever made, so nothing ran. The wait and the call share one *deadline*. Once the call has left, a failure is
+    handled as a first attempt's would be, except that a lost reply never sends it again."""
+    if not never_sent(statuses):
+        return None
+    started = time.monotonic()
+    srv = _lookup_reconnectable_server(server_name, require_loop=True)
+
+    def send_in_time() -> str:
+        if is_interrupted():
+            raise InterruptedError("User sent a new message")
+        if (left := deadline - time.monotonic()) <= 0:
+            raise TimeoutError("the tool's time limit ran out before the call could be sent")
+        return send(left)
+
+    if srv is not None and wait_for_restart(srv, request["session"], min(deadline, started + RESTART_WAIT_SECONDS)):
+        logger.info("MCP server '%s': %s met a refused connection; the server is back, sending it now", server_name, op_description)
+        try:
+            return _retry_once(server_name, send_in_time, op_description, "a refused connection", tool_name=tool_name)
+        except _RetryFailed as failed:
+            if not never_sent(statuses):
+                for recover in sent_recoverers:
+                    recovered = recover(server_name, failed.exc, send_in_time, op_description)
+                    if recovered is not None:
+                        return recovered
+                raise
+    return _strike(server_name, _NOT_SENT_MSG.format(s=server_name, t=time.monotonic() - started))
 
 
 def _handle_stdio_child_exited_and_retry(server_name: str, exc: Exception, retry_call, op_description: str, *,
@@ -846,7 +884,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
         statuses: dict = {}
         rejections: dict = {}
         reached_server = False
-        request = {"sent": False}  # this attempt only: a timeout while it still waited its turn sent nothing
+        request: dict = {"sent": False, "session": None}  # this attempt only: a timeout while it still waited its turn sent nothing
 
         async def _call():
             nonlocal reached_server
@@ -861,11 +899,14 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 _check_call_admission(server)
                 prev_reached = reached_server
                 reached_server = request["sent"] = True
+                request["session"] = getattr(server, "session", None)
                 try:
                     result = await _call_tool_racing_stdio_death(
                         server, server_name, tool_name, args, _on_progress if report is not None else None)
                 except Exception as exc:
-                    if _never_reached_server(exc) or 401 in statuses.values():
+                    if never_sent(statuses):
+                        request["sent"] = False
+                    if _never_reached_server(exc) or 401 in statuses.values() or not request["sent"]:
                         reached_server = prev_reached
                     raise
             if getattr(server, "_mark_session_proven", None) is not None:
@@ -890,11 +931,16 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
         )
         auth = partial(_handle_auth_error_and_retry, write_reply_lost=_write_reply_lost,
                        swallowed_401=partial(_claim_tool_call_401, statuses), tool_name=tool_name)
+        missing_scope = partial(_handle_missing_scope, rejections=rejections)
+        refused = partial(
+            _handle_refused_connect, statuses=statuses, request=request, deadline=time.monotonic() + tool_timeout,
+            send=lambda left: _run_admitted(server_name, server, _call, left), sent_recoverers=(missing_scope, auth),
+            tool_name=tool_name)
         try:
             text = _dispatch(
                 server_name, server, op, _call, tool_timeout,
                 (partial(_handle_stdio_child_exited_and_retry, write_reply_lost=_write_reply_lost, tool_name=tool_name),
-                 partial(_handle_missing_scope, rejections=rejections), auth, session_expired),
+                 refused, missing_scope, auth, session_expired),
                 _on_failure, record_outcome=True, tool_name=tool_name, rejections=rejections,
                 write_reply_lost=_write_reply_lost)
         finally:
