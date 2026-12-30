@@ -667,9 +667,14 @@ function startLineDrag(event: ReactDragEvent<HTMLElement>, filePath: string, { e
 /** Windowed, syntax-highlighted source. The gutter's line selection produces a
  *  `path:line` composer ref, so it is inert without a `filePath` (artifact
  *  content has no path to reference lines against). */
-export function SourceView({ filePath, language, text }: { filePath?: string; language: string; text: string }) {
+export function SourceView({ filePath, language, tabId = '', text }: {
+  filePath?: string
+  language: string
+  tabId?: string
+  text: string
+}) {
   const { t } = useI18n()
-  const { clickLines, rootRef, selection } = useLineSelection(filePath, text)
+  const { clickLines, rootRef, selection } = useLineSelection(filePath, text, tabId)
   const inSelection = (line: number) => selection != null && line >= selection.start && line <= selection.end
 
   const handleLineClick = (event: ReactMouseEvent, line: number) => {
@@ -1509,7 +1514,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
             {t.preview.saveFailed(saveError)}
           </div>
         )}
-        <EditorSelectionToChat conflict={conflict} dirty={dirty} filePath={filePath}>
+        <EditorSelectionToChat conflict={conflict} dirty={dirty} filePath={filePath} tabId={tabId}>
           <CodeEditor
             filePath={filePath}
             initialValue={draftRef.current}
@@ -1673,11 +1678,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
                 showLineNumbers
               />
             ) : (
-              <SourceView
-                filePath={filePath}
-                language={sourceLanguage}
-                text={state.text}
-              />
+              <SourceView filePath={filePath} language={sourceLanguage} tabId={tabId} text={state.text} />
             )}
           </div>
         )}
