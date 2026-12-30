@@ -59,6 +59,10 @@ _MAX_REFRESH_WAIT_SECONDS = 3600.0
 # endpoint, or the encoded placeholder itself).
 _ENTRA_TENANT_ENDPOINT_RE = re.compile(r"^https://login\.microsoftonline\.com/[^/]+/v2\.0/?$")
 
+# Entra's sign-in hosts: the public cloud, US Government, and China.
+_ENTRA_LOGIN_HOSTS = frozenset({
+    "login.microsoftonline.com", "login.microsoftonline.us", "login.partner.microsoftonline.cn"})
+
 _authorization_requested = contextvars.ContextVar("_mcp_oauth_authorization_requested", default=False)
 
 
@@ -943,6 +947,22 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         self._hermes_pin_configured_scope()
         return registration()
 
+    async def _hermes_entra_refresh_retry(self, out, sent):
+        """The refresh *out* again, naming the scope this sign-in was granted, when Entra refused it for
+        naming none: AADSTS90009, sent when the OAuth client is also the resource (an internal MCP server
+        behind its own app registration). Refused once, every renewal is, so the user signed in hourly.
+        None for any other answer, and when the stored sign-in does not record a scope: asking for the
+        configured one instead could name permissions the user never approved."""
+        scope = getattr(self.context.current_tokens, "scope", None)
+        if (not scope or getattr(sent, "status_code", None) != 400 or out.method != "POST"
+                or out.url.host not in _ENTRA_LOGIN_HOSTS or b"AADSTS90009" not in await sent.aread()):
+            return None
+        form = dict(parse_qsl(out.content.decode(), keep_blank_values=True))
+        if form.get("grant_type") != "refresh_token" or "scope" in form:
+            return None
+        headers = {name: value for name, value in out.headers.items() if name not in ("content-length", "host")}
+        return type(out)("POST", out.url, data={**form, "scope": scope}, headers=headers)
+
     async def _hermes_inspect_response(self, request, out, sent, discovery_failures: list[str]):
         """The response the SDK sees for *out*: a resource challenge records its scope demand, a
         discovery failure is collected for the error message, an anonymous resource success may become
@@ -1461,6 +1481,8 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
                         stamp_default_user_agent(out)
                     try:
                         sent = yield out
+                        if (again := await self._hermes_entra_refresh_retry(out, sent)) is not None:
+                            sent = yield again
                     except GeneratorExit:
                         await inner.aclose()
                         raise
