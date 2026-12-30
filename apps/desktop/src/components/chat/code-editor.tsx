@@ -3,13 +3,14 @@ import { bracketMatching, indentOnInput, LanguageDescription } from '@codemirror
 import { languages } from '@codemirror/language-data'
 import { Compartment, EditorState } from '@codemirror/state'
 import { Decoration, drawSelection, EditorView, keymap, lineNumbers } from '@codemirror/view'
-import { type RefObject, useEffect, useRef } from 'react'
+import { type RefObject, useEffect, useLayoutEffect, useRef } from 'react'
 
 import { tryFormatJson } from '@/lib/json-format'
 import { cn } from '@/lib/utils'
 import { useTheme } from '@/themes/context'
 
 import { keepLineEndings } from './code-editor-line-endings'
+import { type ParkedEditor, parkEditor } from './code-editor-parking'
 import { githubEditorTheme } from './code-editor-theme'
 
 type FormatOutcome = { ok: true } | { ok: false; error: string }
@@ -63,7 +64,11 @@ interface CodeEditorProps {
   onFormatJsonError?: (error: string) => void
   /** Fires with the primary cursor offset whenever the selection moves. */
   onCursorChange?: (pos: number) => void
+  /** Unmounting: what to pass back as `parked` to continue with the same undo history, caret and scroll. */
+  onPark?: (parked: null | ParkedEditor) => void
   onSave?: () => void
+  /** Read once at mount, like `initialValue`, and ignored when its text differs from that. */
+  parked?: null | ParkedEditor
   /** Soft-wrap long lines in a pane editor. `framed` editors always wrap. */
   wrap?: boolean
 }
@@ -192,7 +197,9 @@ export function CodeEditor({
   onChange,
   onCursorChange,
   onFormatJsonError,
+  onPark,
   onSave,
+  parked,
   wrap = false
 }: CodeEditorProps) {
   const { resolvedMode } = useTheme()
@@ -207,12 +214,15 @@ export function CodeEditor({
   const onChangeRef = useRef(onChange)
   const onCursorChangeRef = useRef(onCursorChange)
   const onFormatJsonErrorRef = useRef(onFormatJsonError)
+  const onParkRef = useRef(onPark)
+  const parkRef = useRef<(() => void) | null>(null)
   const onSaveRef = useRef(onSave)
   const formatJsonRef = useRef(formatJson)
   onCancelRef.current = onCancel
   onChangeRef.current = onChange
   onCursorChangeRef.current = onCursorChange
   onFormatJsonErrorRef.current = onFormatJsonError
+  onParkRef.current = onPark
   onSaveRef.current = onSave
   formatJsonRef.current = formatJson
 
@@ -242,15 +252,18 @@ export function CodeEditor({
       return true
     }
 
-    const lineEndings = keepLineEndings(initialValue)
+    const resumed = parked?.text === initialValue ? parked : null
+    const lineEndings = resumed?.lineEndings ?? keepLineEndings(initialValue)
 
     const state = EditorState.create({
       doc: initialValue,
+      selection: resumed?.selection,
       extensions: [
         // Gutter only outside framed mode — framed prose reads better flush.
         ...(framed ? [] : [lineNumbers()]),
         history(),
         lineEndings.extension,
+        resumed?.fields ?? [],
         drawSelection(),
         indentOnInput(),
         bracketMatching(),
@@ -296,10 +309,11 @@ export function CodeEditor({
       ]
     })
 
-    const view = new EditorView({ parent: host, state })
+    const view = new EditorView({ parent: host, scrollTo: resumed?.scroll, state })
     // Keeps that mask filled under window glass (`[data-glass-opaque]` in styles.css).
     view.dom.querySelector('.cm-gutters')?.setAttribute('data-glass-opaque', '')
     viewRef.current = view
+    parkRef.current = () => onParkRef.current?.(parkEditor(view, lineEndings))
 
     if (apiRef) {
       apiRef.current = {
@@ -328,6 +342,7 @@ export function CodeEditor({
     return () => {
       view.destroy()
       viewRef.current = null
+      parkRef.current = null
 
       if (apiRef) {
         apiRef.current = null
@@ -337,6 +352,9 @@ export function CodeEditor({
     // file or discard. Theme/language are applied reactively below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // A layout cleanup, because the scroll position is gone once the editor has left the page.
+  useLayoutEffect(() => () => parkRef.current?.(), [])
 
   // Load + apply syntax highlighting for the file's language (lazy per language).
   useEffect(() => {
