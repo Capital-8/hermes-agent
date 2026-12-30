@@ -10,6 +10,7 @@ import { cn } from '@/lib/utils'
 import { useTheme } from '@/themes/context'
 
 import { keepLineEndings } from './code-editor-line-endings'
+import { type LinePlace, openEditorAt } from './code-editor-place'
 import { githubEditorTheme } from './code-editor-theme'
 
 type FormatOutcome = { ok: true } | { ok: false; error: string }
@@ -64,6 +65,8 @@ interface CodeEditorProps {
   /** Fires with the primary cursor offset whenever the selection moves. */
   onCursorChange?: (pos: number) => void
   onSave?: () => void
+  /** Where to open instead of at the top. Read once at mount. */
+  startAt?: LinePlace | null
   /** Soft-wrap long lines in a pane editor. `framed` editors always wrap. */
   wrap?: boolean
 }
@@ -193,6 +196,7 @@ export function CodeEditor({
   onCursorChange,
   onFormatJsonError,
   onSave,
+  startAt,
   wrap = false
 }: CodeEditorProps) {
   const { resolvedMode } = useTheme()
@@ -319,6 +323,10 @@ export function CodeEditor({
           view.focus()
         }
       }
+    }
+
+    if (startAt) {
+      openEditorAt(view, startAt)
     }
 
     // Focus on mount so entering edit mode (button or double-click) lands the

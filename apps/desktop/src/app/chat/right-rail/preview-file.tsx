@@ -50,6 +50,7 @@ import {
   decodeHashFragment,
   noteDirectory,
   rehypePreviewHeadingIds,
+  rehypePreviewSourceLines,
   remarkPreviewFileLinks,
   scrollPreviewHeading
 } from '@/lib/preview-markdown-links'
@@ -70,8 +71,10 @@ import { $connection, $currentCwd } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
 import { notifyWorkspaceChanged } from '@/store/workspace-events'
 
+import { usePreviewEditKey } from './preview-edit-key'
 import { resolveBinaryPreviewDataUrl, useLocalFileAutoRefresh } from './preview-file-watch'
 import { MarkdownSpan } from './preview-math'
+import { EditorPlaceBox, editorStart, readingPlace, type ReadingPlace, RestoreReadingPlace } from './preview-reading-place'
 import { usePreviewSelectAll } from './preview-select-all'
 import { type SourceBodyProps, WrappedSource } from './preview-wrapped-source'
 import { ReportExportMenu } from './report-export-menu'
@@ -203,19 +206,6 @@ interface LocalPreviewState {
   /** Some bytes are not UTF-8: they were read as U+FFFD, and writing `text` back would destroy them. */
   lossy?: boolean
   truncated?: boolean
-}
-
-// True when focus is in a field that should swallow plain keystrokes (so the
-// bare-`e` edit shortcut never fires while the user is typing in the composer,
-// a search box, or the editor itself).
-function isTypableElement(el: Element | null): boolean {
-  if (!el) {
-    return false
-  }
-
-  const tag = el.tagName
-
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (el as HTMLElement).isContentEditable
 }
 
 function fileEditScopeKey() {
@@ -521,9 +511,12 @@ const MARKDOWN_COMPONENTS = {
 // Passing either plugin list REPLACES Streamdown's defaults, so both spread them.
 const PREVIEW_REMARK_PLUGINS = [...Object.values(defaultRemarkPlugins), remarkPreviewFileLinks]
 const PREVIEW_REHYPE_PLUGINS = [...Object.values(defaultRehypePlugins), rehypePreviewHeadingIds]
+const PREVIEW_REHYPE_PLUGINS_WITH_LINES = [...PREVIEW_REHYPE_PLUGINS, rehypePreviewSourceLines]
 
 export function MarkdownPreview({ filePath, sessionId, text }: { filePath?: string; sessionId?: string; text: string }) {
   const mathText = useMemo(() => normalizeFilePreviewMath(text), [text])
+  // Math put on lines of its own moves everything below it, so then no block claims a line of the file.
+  const sameLines = useMemo(() => mathText.split('\n').length === text.split('\n').length, [mathText, text])
 
   const note = useMemo(() => ({ filePath, sessionId }), [filePath, sessionId])
 
@@ -540,7 +533,7 @@ export function MarkdownPreview({ filePath, sessionId, text }: { filePath?: stri
           mode="static"
           parseIncompleteMarkdown={false}
           plugins={{ math: previewMathPlugin }}
-          rehypePlugins={PREVIEW_REHYPE_PLUGINS}
+          rehypePlugins={sameLines ? PREVIEW_REHYPE_PLUGINS_WITH_LINES : PREVIEW_REHYPE_PLUGINS}
           remarkPlugins={PREVIEW_REMARK_PLUGINS}
         >
           {mathText}
@@ -753,6 +746,7 @@ export function SourceView({ filePath, language, text }: { filePath?: string; la
             ? 'bg-amber-200/45 text-amber-900 dark:bg-amber-300/20 dark:text-amber-100'
             : filePath && 'hover:text-foreground'
         )}
+        data-source-line={line}
         draggable={Boolean(filePath)}
         key={line}
         onClick={event => handleLineClick(event, line)}
@@ -1153,10 +1147,8 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
   const [saveError, setSaveError] = useState<null | string>(null)
   const [conflict, setConflict] = useState(false)
   const [selfReload, setSelfReload] = useState(0)
-  // For the bare-`e` shortcut: the read-view root (to detect focus-within) and a
-  // hover flag (no state — only the keydown handler reads it).
   const readViewRef = useRef<HTMLDivElement>(null)
-  const hoverRef = useRef(false)
+  const placeRef = useRef<null | ReadingPlace>(null)
   const fsCacheKey = desktopFsCacheKey(useStore($connection))
   const filePath = filePathForTarget(target)
   const forcePreview = forcedPath === filePath
@@ -1365,6 +1357,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
 
   const beginEdit = () => {
     editStartAutoKeyRef.current = autoReloadKey
+    placeRef.current = readingPlace(readViewRef.current)
     const text = state.text ?? ''
     editorScopeRef.current = fileEditScopeKey()
     baselineRef.current = text
@@ -1377,43 +1370,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
     setEditing(true)
   }
 
-  // Latest `beginEdit` for the keydown listener, so the listener can stay
-  // subscribed across renders without recreating itself or going stale.
-  const beginEditRef = useRef(beginEdit)
-  beginEditRef.current = beginEdit
-
-  // Bare `e` enters edit mode when the file pane is hovered or focused and no
-  // typable field has focus — a fast, button-free path (double-click felt laggy
-  // because of the browser's click-disambiguation delay).
-  useEffect(() => {
-    if (!canEdit || editing) {
-      return
-    }
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'e' || event.metaKey || event.ctrlKey || event.altKey) {
-        return
-      }
-
-      if (isTypableElement(document.activeElement)) {
-        return
-      }
-
-      const root = readViewRef.current
-      const focusWithin = Boolean(root && document.activeElement && root.contains(document.activeElement))
-
-      if (!hoverRef.current && !focusWithin) {
-        return
-      }
-
-      event.preventDefault()
-      beginEditRef.current()
-    }
-
-    window.addEventListener('keydown', onKeyDown)
-
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [canEdit, editing])
+  const hoverProps = usePreviewEditKey({ canEdit, editing }, readViewRef, beginEdit)
 
   // Drops the loaded text together with the editor: it is older than the file now, and an Edit
   // pressed before the reload starts would open on it.
@@ -1528,9 +1485,10 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
   // watcher, workspace tick) can't unmount the editor and drop the draft. Uses
   // the SAME container + fixed-height header as the read view so entering edit
   // never shifts the body — only the trailing controls and the body swap.
+  // Keyed, so it leaves the page whole: without its header the editor grows, and at the end of a file scrolls.
   if (editing) {
     return (
-      <div className="flex h-full flex-col overflow-hidden bg-transparent">
+      <div className="flex h-full flex-col overflow-hidden bg-transparent" key="editor">
         <PreviewModeSwitcher
           active="source"
           modes={[]}
@@ -1543,7 +1501,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
             {t.preview.saveFailed(saveError)}
           </div>
         )}
-        <div className="min-h-0 flex-1 overflow-hidden">
+        <EditorPlaceBox place={placeRef}>
           <CodeEditor
             filePath={filePath}
             initialValue={draftRef.current}
@@ -1551,9 +1509,10 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
             onCancel={cancelEdit}
             onChange={handleEditorChange}
             onSave={() => void saveEdit()}
+            startAt={editorStart(placeRef)}
             wrap={wrapsLongLines(sourceLanguage)}
           />
-        </div>
+        </EditorPlaceBox>
       </div>
     )
   }
@@ -1652,6 +1611,8 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
     // outranks the diff-first default.
     const mode = userMode && modes.includes(userMode) ? userMode : onSelectRendered ? 'source' : autoMode
     const selectMode = (next: PreviewViewMode) => {
+      placeRef.current = null
+
       if (next === 'rendered' && onSelectRendered) {
         onSelectRendered()
       } else {
@@ -1662,13 +1623,8 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
     return (
       <div
         className="flex h-full flex-col overflow-hidden bg-transparent"
-        onMouseEnter={() => {
-          hoverRef.current = true
-        }}
-        onMouseLeave={() => {
-          hoverRef.current = false
-        }}
         ref={readViewRef}
+        {...hoverProps}
       >
         <PreviewNotice lossy={state.lossy} truncated={state.truncated} />
         <PreviewModeSwitcher
@@ -1715,6 +1671,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
             )}
           </div>
         )}
+        <RestoreReadingPlace key={mode} place={placeRef} root={readViewRef} text={state.text} />
       </div>
     )
   }
