@@ -4585,6 +4585,8 @@ export const deOverrides = {
       continuationBusy:
         'Ziel fortgesetzt — Session ist beschäftigt; stoppe zuerst die aktuelle Antwort (Stopp-Button oder Esc), um fortzufahren',
       controlUnavailable: msg => `Session-Steuerung nicht verfügbar: ${msg}`,
+      mustUsePlatform: platform => `Das ist ein ${platform}-Chat. Verwenden Sie dafür ${platform}.`,
+      cannotControl: 'Dieser Chat lässt sich von hier aus nicht steuern.',
       dismissError: 'Fehler verwerfen',
       add: 'Hinzufügen'
     },
