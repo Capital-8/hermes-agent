@@ -896,6 +896,11 @@ def _tail_server_stderr(server_name: str, *, max_bytes: int = 8192, max_lines: i
 
 _SAFE_ENV_KEYS = frozenset({"PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "SHELL", "TMPDIR"})
 
+# A CA file named here replaces the child's own public roots, and Hermes reads SSL_CERT_FILE on top of the
+# system store, so it may hold one private CA: only a file with a full set of roots goes to every server.
+_CA_BUNDLE_ENV_KEYS = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
+_FULL_CA_BUNDLE_CERTS = 50  # public root sets hold well over 100
+
 # Windows process/location vars needed by launcher-style tools (e.g. Docker Desktop's MCP plugin discovery).
 _SAFE_ENV_KEYS_CASE_INSENSITIVE = frozenset({
     "ALLUSERSPROFILE", "APPDATA", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)",
@@ -951,9 +956,23 @@ class _RenderedStr(str):
         return rendered
 
 
+def _ca_env() -> dict:
+    """The parent's CA settings a stdio server can take without losing trust it has: Node's file only adds
+    roots. Without them a server behind TLS inspection starts and then fails every HTTPS call (#106984)."""
+    env = {key: os.environ[key] for key in ("NODE_EXTRA_CA_CERTS",) if os.environ.get(key)}
+    for key in _CA_BUNDLE_ENV_KEYS:
+        try:
+            certs = Path(os.environ.get(key) or "").read_bytes().count(b"BEGIN CERTIFICATE")
+        except OSError:  # unset, or a path the server could not read either
+            continue
+        if certs >= _FULL_CA_BUNDLE_CERTS:
+            env[key] = os.environ[key]
+    return env
+
+
 def _build_safe_env(user_env: Optional[dict]) -> dict:
     """Filtered env for stdio subprocesses so API keys/tokens don't leak: the safe baseline
-    keys, ``XDG_*``, vars injected by an external secret source (users configured that backend
+    keys, ``XDG_*``, CA settings (``_ca_env``), vars injected by an external secret source (users configured that backend
     precisely so subprocesses can consume them), plus the server config's own ``env``."""
     from agent.secret_scope import get_secret
     from hermes_cli.env_loader import secret_source_names
@@ -961,6 +980,7 @@ def _build_safe_env(user_env: Optional[dict]) -> dict:
     env = {
         key: value for key, value in os.environ.items()
         if key in _SAFE_ENV_KEYS or key.upper() in _SAFE_ENV_KEYS_CASE_INSENSITIVE or key.startswith("XDG_")}
+    env.update(_ca_env())
     source_names = secret_source_names()
     withheld = hermes_consumed_credentials(source_names) if source_names else ()
     for key in source_names:
