@@ -71,6 +71,7 @@ import { $focusedStoredSessionId } from '@/store/session-focus'
 import { notifyWorkspaceChanged } from '@/store/workspace-events'
 
 import { resolveBinaryPreviewDataUrl, useLocalFileAutoRefresh } from './preview-file-watch'
+import { useLeaveEdit } from './preview-leave-edit'
 import { MarkdownSpan } from './preview-math'
 import { usePreviewSelectAll } from './preview-select-all'
 import { type SourceBodyProps, WrappedSource } from './preview-wrapped-source'
@@ -1150,6 +1151,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
   // The file whose write has not answered yet, even when its editor was closed meanwhile. It cannot be
   // edited again before that: the new edit would start on the text from before the save.
   const [writingPath, setWritingPath] = useState<null | string>(null)
+  const savingRef = useRef(false)
   const [saveError, setSaveError] = useState<null | string>(null)
   const [conflict, setConflict] = useState(false)
   const [selfReload, setSelfReload] = useState(0)
@@ -1336,8 +1338,6 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
   // moment keeps the latest text and the disk text it is compared against.
   // While a save is writing, the old baseline is about to leave the disk, so
   // text undone back to it is still an edit to keep.
-  const savingRef = useRef(false)
-
   const parkDraft = useCallback(() => {
     const { current: draft } = draftRef
     const { current: baseline } = baselineRef
@@ -1423,7 +1423,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
     setSelfReload(n => n + 1)
   }
 
-  const cancelEdit = () => {
+  const leaveEdit = useLeaveEdit({ editing, label: target.label, savingRef, tabId }, () => {
     setSaveError(null)
     setConflict(false)
 
@@ -1433,7 +1433,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
     } else {
       setEditing(false)
     }
-  }
+  })
 
   const discardAndReload = () => {
     setConflict(false)
@@ -1453,7 +1453,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
 
     const savePath = filePath
     const closedMeanwhile = () => !editingRef.current && filePathRef.current === savePath
-    let closedByThisSave = false
+    let editor: 'closed' | 'open' | 'unsaved' = 'unsaved'
     setWritingPath(savePath)
 
     try {
@@ -1482,6 +1482,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
         return
       }
 
+      editor = 'open'
       baselineRef.current = outcome.writtenDraft
       setConflict(false)
       notifyWorkspaceChanged()
@@ -1490,7 +1491,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
       // the write request was in flight, so those keystrokes are never dropped.
       if (draftRef.current === outcome.writtenDraft) {
         // At once: a key pressed before a scheduled close would still reach the editor and go down with it.
-        closedByThisSave = true
+        editor = 'closed'
         flushSync(() => {
           setDirty(false)
           closeAndReload()
@@ -1518,9 +1519,11 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
       }
 
       // Cancel came first: what is on disk now is only known from a new read.
-      if (!closedByThisSave && closedMeanwhile()) {
+      if (editor !== 'closed' && closedMeanwhile()) {
         closeAndReload()
       }
+
+      leaveEdit.saveAnswered(editor === 'open' && filePathRef.current === savePath)
     }
   }
 
@@ -1535,7 +1538,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
           active="source"
           modes={[]}
           onSelect={() => {}}
-          trailing={<EditControls dirty={dirty} onCancel={cancelEdit} onSave={() => void saveEdit()} saving={saving} />}
+          trailing={<EditControls dirty={dirty} onCancel={leaveEdit.requestLeave} onSave={() => void saveEdit()} saving={saving} />}
         />
         {conflict && <DiskChangedNotice onDiscard={discardAndReload} onOverwrite={() => void saveEdit(true)} />}
         {saveError && (
@@ -1545,15 +1548,17 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
         )}
         <div className="min-h-0 flex-1 overflow-hidden">
           <CodeEditor
+            apiRef={leaveEdit.editorApi}
             filePath={filePath}
             initialValue={draftRef.current}
             key={editorKey}
-            onCancel={cancelEdit}
-            onChange={handleEditorChange}
+            onCancel={leaveEdit.requestLeave}
+            onChange={value => handleEditorChange(leaveEdit.typedOn(value))}
             onSave={() => void saveEdit()}
             wrap={wrapsLongLines(sourceLanguage)}
           />
         </div>
+        {leaveEdit.question}
       </div>
     )
   }
