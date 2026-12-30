@@ -32,7 +32,7 @@ _POLL_S = 0.25
 
 class _Pending:
     __slots__ = ("addressed", "answered_by", "declined", "error", "event", "events", "locked", "method", "params",
-                 "qids", "recipients", "replay", "result", "session_id", "target", "value")
+                 "qids", "recipients", "renewed", "replay", "result", "session_id", "target", "value")
 
     def __init__(self, session_id, qids=None, events=None, method=None, params=None, replay=True, target=None):
         self.event = threading.Event()
@@ -50,6 +50,7 @@ class _Pending:
         # A batch clarify: its question ids and the answers ``clarify.lock`` has locked so far.
         self.qids = tuple(qids) if qids else None
         self.locked = {}
+        self.renewed = False  # someone is answering: the wait starts its timeout again (:func:`renew`)
         # A request sent to ONE connection (the user's device: ``gateway/user_device_bridge.py``): only
         # that transport receives it and only that transport may settle it.
         self.target = target
@@ -257,6 +258,17 @@ def lock_answer(request_id, question_id, answer, *, session_ok=lambda session_id
     return remaining
 
 
+def renew(request_id, events) -> bool:
+    """Someone is filling in the batch *request_id* asked on *events*: its wait gets its whole timeout
+    again from now. False when no such batch is open there."""
+    with _lock:
+        pending = _open.get(request_id)
+        if pending is None or pending.qids is None or pending.events is not events:
+            return False
+        pending.renewed = True
+        return True
+
+
 def _ask(events, session_id, method, params, *, cancelled, timeout, qids=None, replay=True, target=None,
          recipients=None):
     if target is None and not (events.fanout.transports() if recipients is None else recipients):
@@ -288,6 +300,8 @@ def _ask(events, session_id, method, params, *, cancelled, timeout, qids=None, r
     reason = "timeout"
     while not pending.event.wait(_POLL_S):
         waited += _POLL_S
+        if pending.renewed:
+            pending.renewed, waited = False, 0.0
         if cancelled():
             reason = "interrupted"
             break
