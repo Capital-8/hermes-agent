@@ -25,7 +25,7 @@ import { chunkTextLines, useFixedRowWindow } from '@/components/chat/fixed-row-w
 import { LazyShiki as ShikiHighlighter, ViewportShiki } from '@/components/chat/shiki-highlighter'
 import { ShowInFolderFrom } from '@/components/chat/show-in-folder'
 import { PageLoader } from '@/components/page-loader'
-import { Tip } from '@/components/ui/tooltip'
+import { Tip, TipKeybindLabel } from '@/components/ui/tooltip'
 import { translateNow, useI18n } from '@/i18n'
 import {
   desktopFileDiff,
@@ -70,6 +70,7 @@ import { $connection, $currentCwd } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
 import { notifyWorkspaceChanged } from '@/store/workspace-events'
 
+import { usePreviewEditShortcut } from './preview-edit-shortcut'
 import { resolveBinaryPreviewDataUrl, useLocalFileAutoRefresh } from './preview-file-watch'
 import { MarkdownSpan } from './preview-math'
 import { usePreviewSelectAll } from './preview-select-all'
@@ -203,19 +204,6 @@ interface LocalPreviewState {
   /** Some bytes are not UTF-8: they were read as U+FFFD, and writing `text` back would destroy them. */
   lossy?: boolean
   truncated?: boolean
-}
-
-// True when focus is in a field that should swallow plain keystrokes (so the
-// bare-`e` edit shortcut never fires while the user is typing in the composer,
-// a search box, or the editor itself).
-function isTypableElement(el: Element | null): boolean {
-  if (!el) {
-    return false
-  }
-
-  const tag = el.tagName
-
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (el as HTMLElement).isContentEditable
 }
 
 function fileEditScopeKey() {
@@ -992,7 +980,7 @@ function PreviewTrailingActions({ canEdit, filePath, isMarkdown, mode, onEdit, s
       <PreviewFileActions filePath={filePath} sessionId={sessionId} />
       {exportable && <ReportExportMenu filePath={filePath} sessionId={sessionId} text={text} />}
       {canEdit && (
-        <Tip label={`${t.preview.edit} (e)`}>
+        <Tip label={<TipKeybindLabel actionId="view.editPreview" text={t.preview.edit} />}>
           <button
             className="flex items-center gap-1 text-[0.625rem] font-bold text-muted-foreground underline-offset-4 transition-colors hover:text-foreground"
             onClick={onEdit}
@@ -1153,10 +1141,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
   const [saveError, setSaveError] = useState<null | string>(null)
   const [conflict, setConflict] = useState(false)
   const [selfReload, setSelfReload] = useState(0)
-  // For the bare-`e` shortcut: the read-view root (to detect focus-within) and a
-  // hover flag (no state — only the keydown handler reads it).
   const readViewRef = useRef<HTMLDivElement>(null)
-  const hoverRef = useRef(false)
   const fsCacheKey = desktopFsCacheKey(useStore($connection))
   const filePath = filePathForTarget(target)
   const forcePreview = forcedPath === filePath
@@ -1377,43 +1362,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
     setEditing(true)
   }
 
-  // Latest `beginEdit` for the keydown listener, so the listener can stay
-  // subscribed across renders without recreating itself or going stale.
-  const beginEditRef = useRef(beginEdit)
-  beginEditRef.current = beginEdit
-
-  // Bare `e` enters edit mode when the file pane is hovered or focused and no
-  // typable field has focus — a fast, button-free path (double-click felt laggy
-  // because of the browser's click-disambiguation delay).
-  useEffect(() => {
-    if (!canEdit || editing) {
-      return
-    }
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'e' || event.metaKey || event.ctrlKey || event.altKey) {
-        return
-      }
-
-      if (isTypableElement(document.activeElement)) {
-        return
-      }
-
-      const root = readViewRef.current
-      const focusWithin = Boolean(root && document.activeElement && root.contains(document.activeElement))
-
-      if (!hoverRef.current && !focusWithin) {
-        return
-      }
-
-      event.preventDefault()
-      beginEditRef.current()
-    }
-
-    window.addEventListener('keydown', onKeyDown)
-
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [canEdit, editing])
+  usePreviewEditShortcut(readViewRef, canEdit, beginEdit)
 
   // Drops the loaded text together with the editor: it is older than the file now, and an Edit
   // pressed before the reload starts would open on it.
@@ -1660,16 +1609,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
     }
 
     return (
-      <div
-        className="flex h-full flex-col overflow-hidden bg-transparent"
-        onMouseEnter={() => {
-          hoverRef.current = true
-        }}
-        onMouseLeave={() => {
-          hoverRef.current = false
-        }}
-        ref={readViewRef}
-      >
+      <div className="flex h-full flex-col overflow-hidden bg-transparent" ref={readViewRef}>
         <PreviewNotice lossy={state.lossy} truncated={state.truncated} />
         <PreviewModeSwitcher
           active={mode}
