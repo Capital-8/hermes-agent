@@ -34,6 +34,7 @@ from tools.mcp.elicitation import ElicitationHandler, SamplingHandler
 from tools.mcp.listing_guard import guard_session_streams
 from tools.mcp.structured_output import install_lenient_output_validation
 from tools.mcp.call_failures import _unwrap_exception_group
+from tools.mcp.config_values import configured_args, configured_headers
 from tools.mcp.errors import (
     _MCP_HTTP_MAX_BODY_BYTES,
     McpCredentialsRejectedError,
@@ -694,7 +695,7 @@ class MCPServerTask:
             ):
                 await self._preflight_content_type(
                     config["url"],
-                    headers=_transport._configured_headers(config),
+                    headers=configured_headers(config),
                     ssl_verify=config.get("ssl_verify", True),
                     client_cert=_errors._resolve_client_cert(self.name, config),
                     strict_redirect_headers=bool(config.get("strict_redirect_headers")),
@@ -1394,7 +1395,8 @@ class MCPServerTask:
         inputs, _ = _connect_inputs(self.name, config)
         self._resolved_identity = _registration._identity_digest(inputs)
         command, safe_env, stdio_cwd = inputs
-        command, args = await _preflight_stdio_command(self.name, command, _transport._configured_args(config))
+        command, args = await _preflight_stdio_command(self.name, command, configured_args(config))
+        spawn_id = uuid4().hex
         server_params = StdioServerParameters(
             command=command, args=args, env={**(safe_env or {}), _lifecycle._STDIO_SPAWN_ID: spawn_id},
             cwd=stdio_cwd, encoding_error_handler="replace",
