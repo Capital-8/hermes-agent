@@ -16,6 +16,7 @@ import pytest
 from tests.tools.mcp.fixtures import RunningFakeHttpMcpServer, call_mcp_tool, reset_mcp_state
 from tools.context import set_interrupt
 from tools.mcp import handlers
+from tools.mcp.connection import MCPServerTask
 from tools.mcp.manager import register_mcp_servers
 from tools.mcp.unsent_calls import RPC_NOT_SENT, never_sent
 
@@ -56,6 +57,17 @@ def _call_a_closed_port(monkeypatch, while_waiting, **config) -> tuple[dict, dic
 
 def test_a_write_during_a_restart_is_sent_exactly_once(monkeypatch) -> None:
     answer, ran = _call_a_closed_port(monkeypatch, lambda restart: restart())
+    assert json.loads(answer["result"]) == {"written": "a", "calls": 1} and ran["write_item"] == 1
+
+
+def test_a_server_back_while_the_reconnect_task_sleeps_is_still_found(monkeypatch) -> None:
+    """The task's own next attempt would come after the wait has ended."""
+    async def sleep_until_woken(self, _budget) -> None:
+        await self._wait_for_reconnect_or_shutdown(timeout=60)
+
+    monkeypatch.setattr(MCPServerTask, "_backoff_sleep", sleep_until_woken)
+    monkeypatch.setattr(handlers, "RESTART_WAIT_SECONDS", 8.0)
+    answer, ran = _call_a_closed_port(monkeypatch, lambda restart: threading.Timer(3, restart).start())
     assert json.loads(answer["result"]) == {"written": "a", "calls": 1} and ran["write_item"] == 1
 
 

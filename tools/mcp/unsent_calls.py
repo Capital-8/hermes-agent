@@ -13,6 +13,8 @@ from tools.context import is_interrupted
 RPC_NOT_SENT = 0
 RESTART_WAIT_SECONDS = 15.0
 _POLL_SECONDS = 0.05
+# The reconnect task may sleep through the end of the wait: it tries once more this long before it.
+_LAST_TRY_SECONDS = 3.0
 
 
 def never_sent(statuses: dict) -> bool:
@@ -34,10 +36,16 @@ def wait_for_restart(server: Any, failed_session: Any, deadline: float) -> bool:
             server._ready.clear()
             server._reconnect_event.set()
 
+    def last_try() -> None:
+        if not ready() and _loop._can_proactively_wake(server):
+            server._reconnect_retries = 0  # an extra attempt must not park a slow server, and drop its tools, sooner
+            server._reconnect_event.set()
+
     loop = _loop._store.loop
     if loop is None or not loop.is_running():
         return False
     loop.call_soon_threadsafe(reconnect)
+    tried_last = deadline - time.monotonic() <= _LAST_TRY_SECONDS
     while True:
         if is_interrupted():
             raise InterruptedError("User sent a new message")
@@ -46,4 +54,7 @@ def wait_for_restart(server: Any, failed_session: Any, deadline: float) -> bool:
             return False
         if ready():
             return True
+        if not tried_last and deadline - now <= _LAST_TRY_SECONDS:
+            tried_last = True
+            loop.call_soon_threadsafe(last_try)
         time.sleep(min(_POLL_SECONDS, deadline - now))
