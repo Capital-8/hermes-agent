@@ -99,6 +99,28 @@ def run_capture(cmd: list[str], *, timeout: float, check: bool = False, env: dic
         timeout=timeout, check=check, stdin=subprocess.DEVNULL, env=env)
 
 
+# ssh's ConnectTimeout also bounds the banner exchange, which behind a ProxyJump/ProxyCommand hop
+# includes logging in to that hop.
+SSH_JUMP_CONNECT_TIMEOUT = 30
+
+
+def ssh_connect_timeout(target_args: list[str], default: int) -> tuple[list[str], int]:
+    """``(-o ConnectTimeout options, seconds)`` for ``[-p N] [-i K] user@host``. An ``-o`` beats the
+    user's ssh config, so a ``ConnectTimeout`` set there gets none from us; otherwise *default*, or
+    longer behind a jump host. ``ssh -G`` only resolves the config, it does not connect."""
+    try:
+        out = run_capture(["ssh", "-G", *target_args], timeout=10).stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    config = {key: value for key, _, value in (line.partition(" ") for line in out.splitlines())}
+    configured = config.get("connecttimeout", "")
+    if configured.isdigit():
+        return [], int(configured) or 120  # 0: no limit of ssh's own
+    if any(config.get(key, "none") != "none" for key in ("proxyjump", "proxycommand")):
+        default = max(default, SSH_JUMP_CONNECT_TIMEOUT)
+    return ["-o", f"ConnectTimeout={default}"], default
+
+
 # --- Commands for an SSH remote's LOGIN shell ---
 # sshd hands every command string to the user's login shell, which reads its rc files first: an
 # ``echo`` there (config.fish, .zshenv, .tcshrc) prints ahead of the command's own output, and fish

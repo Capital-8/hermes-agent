@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from terminal_backends.remote_common import ssh_connect_timeout
 from tools import tool_backend_helpers
 
 logger = logging.getLogger("hermes_cli.setup")
@@ -238,9 +239,11 @@ def _setup_backend_ssh(config: dict) -> None:
     if host and _setup.prompt_yes_no("  Test SSH connection?", True):
         _setup.print_info("  Testing connection...")
         import subprocess
-        ssh_cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", *(["-i", ssh_key] if ssh_key else []),
-                   *(["-p", port] if port and port != "22" else []), f"{user}@{host}" if user else host, "echo ok"]
-        result = subprocess.run(ssh_cmd, timeout=10, **_RUN_KW, check=False)
+        target = [*(["-i", ssh_key] if ssh_key else []), *(["-p", port] if port and port != "22" else []),
+                  f"{user}@{host}" if user else host]
+        connect_opts, connect_secs = ssh_connect_timeout(target, default=5)
+        ssh_cmd = ["ssh", "-o", "BatchMode=yes", *connect_opts, *target, "echo ok"]
+        result = subprocess.run(ssh_cmd, timeout=connect_secs + 5, **_RUN_KW, check=False)
         if result.returncode == 0:
             _setup.print_success("  SSH connection successful!")
         else:
