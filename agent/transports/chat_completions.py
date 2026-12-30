@@ -400,13 +400,16 @@ def _route_requires_mistral_tool_ids(provider: str | None, model: str | None, ba
     return any(marker in model_lower for marker in _MISTRAL_MODEL_MARKERS)
 
 
-def _is_mistral_native(base_url: str | None) -> bool:
-    """Mistral's native ``/v1`` schema, not its ``/openai/v1`` OpenAI-compatible route."""
+def _is_mistral_native(provider: str | None, base_url: str | None) -> bool:
+    """A route on Mistral's native schema: the ``mistral`` provider or a ``mistral.ai`` host (the Mistral row
+    of ``_REASONING_CARRIER_ROUTES``), except the OpenAI-compatible ``/openai/v1`` route on ``mistral.ai``."""
     from urllib.parse import urlparse
     from utils import base_url_host_matches
 
     url = str(base_url or "")
-    return base_url_host_matches(url, "mistral.ai") and urlparse(url).path.strip("/").split("/")[0] != "openai"
+    if base_url_host_matches(url, "mistral.ai"):
+        return urlparse(url).path.strip("/").split("/")[0] != "openai"
+    return (provider or "").strip().lower() == "mistral"
 
 
 def _mistral_native_think_chunk(msg: Any) -> Any:
@@ -631,7 +634,7 @@ class ChatCompletionsTransport(ProviderTransport):
         sanitized_pairs = _reconcile_chat_tool_ids(sanitized_pairs, mistral_tool_ids=mistral_ids)
         if any(s is not None for _, s in sanitized_pairs):
             messages = [m if s is None else s for m, s in sanitized_pairs]
-        if _is_mistral_native(kwargs.get("base_url")):
+        if _is_mistral_native(provider, kwargs.get("base_url")):
             shaped = [_mistral_native_think_chunk(m) for m in messages]
             if any(a is not b for a, b in zip(shaped, messages)):
                 messages = shaped
