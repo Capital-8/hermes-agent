@@ -33,7 +33,7 @@ from tools.mcp.auth.flows import contextvar_set
 from tools.mcp.elicitation import ElicitationHandler, SamplingHandler
 from tools.mcp.listing_guard import guard_session_streams
 from tools.mcp.structured_output import install_lenient_output_validation
-from tools.mcp.call_failures import _unwrap_exception_group
+from tools.mcp.call_failures import _KEEPALIVE_PROBE, _unwrap_exception_group
 from tools.mcp.errors import (
     _MCP_HTTP_MAX_BODY_BYTES,
     McpCredentialsRejectedError,
@@ -536,7 +536,11 @@ class MCPServerTask:
                         continue
                     try:
                         async with self._rpc_lock:
-                            await self._keepalive_probe()
+                            probing = _KEEPALIVE_PROBE.set(True)
+                            try:
+                                await self._keepalive_probe()
+                            finally:
+                                _KEEPALIVE_PROBE.reset(probing)
                     except Exception as exc:
                         root = _unwrap_exception_group(exc)
                         logger.warning(

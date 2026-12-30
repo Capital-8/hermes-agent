@@ -307,6 +307,8 @@ class HermesTokenStorage:
         # record existed reads (False, None): which server it belongs to is unknown.
         self.loaded_metadata_server: tuple[bool, str | None] = (False, None)
         self._bound_issuer: str | None = None
+        # Seconds the current access token was issued for; ``expires_in`` of a loaded one is only what is left.
+        self.issued_lifetime: Any = None
 
     def _path(self, suffix: str) -> Path:
         return _get_token_dir(self._hermes_home) / f"{self._server_name}{suffix}"
@@ -372,6 +374,7 @@ class HermesTokenStorage:
         True for tokens that expired while down. Legacy files without it use the file mtime, clamped
         to zero (self-heals on the next ``set_tokens``)."""
         absolute_expiry = data.pop("expires_at", None)
+        self.issued_lifetime = data.get("expires_in")
         if absolute_expiry is not None:
             data["expires_in"] = _remaining_seconds(absolute_expiry)
         elif data.get("expires_in") is not None:
@@ -423,6 +426,7 @@ class HermesTokenStorage:
 
     async def set_tokens(self, tokens: OAuthToken) -> None:
         record = _model_json(tokens)
+        self.issued_lifetime = record.get("expires_in")
         if record.get("expires_in") is not None:
             with contextlib.suppress(TypeError, ValueError, OverflowError):
                 record["expires_at"] = time.time() + int(record["expires_in"])

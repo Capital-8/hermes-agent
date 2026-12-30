@@ -30,7 +30,7 @@ from tools.mcp.auth import flows as _auth_flows
 from tools.mcp.auth import storage as _auth_storage
 from tools.mcp.auth.flows import OAuthNonInteractiveError, _is_interactive, force_interactive_oauth
 from tools.mcp.auth.storage import HermesTokenStorage, _get_token_dir, _model_json, _safe_filename, _write_json, remove_oauth_tokens
-from tools.mcp.call_failures import _TOOL_CALL_REJECTIONS
+from tools.mcp.call_failures import _KEEPALIVE_PROBE, _TOOL_CALL_REJECTIONS
 from tools.mcp.missing_scope import insufficient_scope
 from tools.mcp.models import _sanitize_error
 
@@ -53,6 +53,12 @@ _DISCOVERY_CONTEXT_LEAD = "Could not read authorization-server metadata"
 _SET_ASIDE_RECHECK_MARGIN_SECONDS = 60.0
 # Longest a token endpoint's Retry-After is honored: a bogus one must not disable refresh for a day.
 _MAX_REFRESH_WAIT_SECONDS = 3600.0
+
+# An idle connection renews its sign-in this long before the access token expires (half its lifetime when that
+# is shorter). Some issuers end the refresh token together with the access token: renewing at expiry is then
+# too late, and the server asked for a new sign-in after an idle hour.
+_EARLY_REFRESH_LEAD_SECONDS = 300.0
+_EARLY_REFRESH_RETRY_SECONDS = 60.0
 
 # A concrete Entra tenant endpoint as it appears in an RFC 9207 ``iss``: same front door and ``/v2.0``
 # path shape as the ``{tenantid}`` template, with the tenant spelled out (a GUID on the tenant-specific
@@ -591,6 +597,9 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         # A refresh token set aside because no metadata could say where it would go; reloaded from disk,
         # and discovery retried, once a token request is due (``async_auth_flow``).
         self._hermes_grant_set_aside = False
+        # (tokens, their real expiry) while an early renewal runs, and the earliest time to try another.
+        self._hermes_early: tuple[Any, float] | None = None
+        self._hermes_early_retry_at = 0.0
         # The live metadata document and the server it was fetched for, recorded when the document is
         # installed (``_hermes_metadata_label``): (document, recorded at all, server or None without PRM).
         self._hermes_metadata_labelled: tuple[Any, bool, str | None] = (None, False, None)
@@ -1023,7 +1032,12 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
                 and await self._hermes_rotated_candidate() is None):  # another grant on disk does not wait
             raise ConnectionError("MCP OAuth refresh deferred until the retry deadline")
         self._coerce_client_secret_post()
-        await self._hermes_acquire_refresh_fence()
+        try:
+            await self._hermes_acquire_refresh_fence()
+        except _auth_storage.RefreshFenceTimeout:
+            if self._hermes_keep_early_token():  # another process is renewing it
+                raise _RefreshCompletedByPeer from None
+            raise
         try:
             candidate = await self._hermes_rotated_candidate()
             if candidate is not None:
@@ -1108,6 +1122,41 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         enforce_refresh_token_issuer(self.context)
         return bool(getattr(self.context.current_tokens, "refresh_token", None))
 
+    def _hermes_start_early_refresh(self) -> bool:
+        """Mark a valid token as due when it is close to expiry, so the SDK's own refresh runs now. True when
+        marked. The caller holds the context lock and has loaded the tokens. Only for an idle connection's
+        keepalive: a slow or failing token endpoint must not hold up a call that works with this token."""
+        context, now = self.context, time.time()
+        expiry, tokens = context.token_expiry_time, context.current_tokens
+        if (not _KEEPALIVE_PROBE.get() or not expiry or now < self._hermes_early_retry_at
+                or not context.is_token_valid() or not context.can_refresh_token()):
+            return False
+        waiting, until = self._hermes_refresh_wait
+        if waiting == tokens.refresh_token and time.monotonic() < until:  # the endpoint's Retry-After
+            return False
+        issued = getattr(self._hermes_storage(), "issued_lifetime", None)
+        lead = min(_EARLY_REFRESH_LEAD_SECONDS, issued / 2) if issued else _EARLY_REFRESH_LEAD_SECONDS
+        if expiry - now > lead:
+            return False
+        self._hermes_early = (tokens, expiry)
+        context.token_expiry_time = 1.0  # long past; 0 means "no expiry" to the SDK
+        return True
+
+    def _hermes_keep_early_token(self) -> bool:
+        """End an early renewal that did not succeed: the token it would have replaced stays in use until its
+        real expiry. False when there is none, so a due refresh keeps its own failure handling."""
+        early, self._hermes_early = self._hermes_early, None
+        if early is None or self.context.current_tokens is not early[0]:
+            return False
+        self.context.token_expiry_time = early[1]
+        left = early[1] - time.time()
+        if left <= 0:
+            return False
+        self._hermes_early_retry_at = time.time() + min(_EARLY_REFRESH_RETRY_SECONDS, left / 2)
+        self._hermes_logger.info("MCP OAuth '%s': early token renewal did not succeed; keeping the current token",
+                                 self._hermes_server_name)
+        return True
+
     async def _store_tokens(self, token_response) -> None:
         self.context.current_tokens = token_response
         self.context.update_token_expiry(token_response)
@@ -1190,10 +1239,14 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
                 self._hermes_refresh_wait = (  # 0 also means a negative or past value
                     getattr(self.context.current_tokens, "refresh_token", None),
                     time.monotonic() + min(delay or 1.0, _MAX_REFRESH_WAIT_SECONDS))
+                if self._hermes_keep_early_token():
+                    return True
                 # False would make the SDK send an anonymous resource request and enter full
                 # authorization; an auth error would park the server until a new sign-in.
                 raise ConnectionError(
                     f"MCP OAuth refresh temporarily unavailable (HTTP {response.status_code})")
+            if self._hermes_keep_early_token():
+                return True
             self.context.clear_tokens()
             return False
         from httpx import HTTPError
@@ -1203,6 +1256,8 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
             token_response = OAuthToken.model_validate_json(await response.aread())
         except (HTTPError, ValidationError):
             self._hermes_logger.warning("Invalid refresh response: %s", response.status_code)
+            if self._hermes_keep_early_token():
+                return True
             self.context.clear_tokens()
             return False
         # RFC 6749 §6: a refresh response may omit refresh_token (AS does not rotate) and scope
@@ -1422,6 +1477,10 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         from mcp.client.auth.oauth2 import OAuthRegistrationError  # health: allow PLC0415 -- keep mcp SDK lazy on startup
 
         while True:
+            async with self.context.lock:  # after any reload, which reads the real expiry again
+                if not self._initialized:
+                    await self._initialize()
+                early = self._hermes_start_early_refresh()
             inner = super().async_auth_flow(request)
             discovery_failures: list[str] = []
             try:
@@ -1461,7 +1520,9 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
                         stamp_default_user_agent(out)
                     try:
                         sent = yield out
-                    except GeneratorExit:
+                    except GeneratorExit:  # the client closes the flow when a request fails on the network
+                        if early:
+                            self._hermes_keep_early_token()  # before the lock goes to the next request
                         await inner.aclose()
                         raise
                     except BaseException as exc:  # health: allow BLE001 -- forward caller exception into inner SDK auth generator
@@ -1470,6 +1531,8 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
                         sent = await self._hermes_inspect_response(request, out, sent, discovery_failures)
                         self._hermes_metadata_label()
             finally:
+                if early:
+                    self._hermes_keep_early_token()
                 await self._hermes_release_refresh_fence()
 
     def _hermes_token_due_soon(self) -> bool:

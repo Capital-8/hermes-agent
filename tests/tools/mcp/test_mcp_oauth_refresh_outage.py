@@ -12,6 +12,7 @@ import pytest
 from tests.tools.mcp.fixtures import RunningFakeOAuthServer, reset_mcp_state
 from tools.mcp.auth import HermesTokenStorage, OAuthNonInteractiveError, suppress_interactive_oauth
 from tools.mcp.auth import coordinator
+from tools.mcp.call_failures import _KEEPALIVE_PROBE
 from tools.mcp.connection import sdk_httpx
 from tools.mcp.errors import _classify_mcp_failure
 
@@ -114,3 +115,49 @@ def test_revoked_grant_still_asks_for_a_new_sign_in(hermes_home, monkeypatch) ->
         srv.config.require_bearer = True
         assert signed_in.get()[:2] == [("/token", None), ("/mcp", None)]
         assert isinstance(signed_in.error, OAuthNonInteractiveError), signed_in.error
+
+
+@pytest.mark.parametrize("failure", ["refused", "outage", "unreachable"])
+def test_idle_keepalive_renews_before_expiry_and_a_failed_renewal_keeps_the_token(hermes_home, monkeypatch, failure) -> None:
+    """Some issuers end the refresh token together with the access token, so the keepalive of an idle connection
+    renews early. Until the token really expires, no failure of that renewal may cost the sign-in."""
+    with RunningFakeOAuthServer() as srv:
+        signed_in = _SignedIn(hermes_home, srv, monkeypatch)
+        clock = SimpleNamespace(now=time.time())
+        monkeypatch.setattr(coordinator.time, "time", lambda: clock.now)
+        path = signed_in.storage._tokens_path()
+
+        def stored(left: float) -> None:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            path.write_text(json.dumps({**data, "expires_in": 3600, "expires_at": time.time() + left}), encoding="utf-8")
+
+        def keepalive() -> list[tuple[str, str | None]]:
+            token = _KEEPALIVE_PROBE.set(True)
+            try:
+                return signed_in.get()
+            finally:
+                _KEEPALIVE_PROBE.reset(token)
+
+        stored(200)  # reloaded from disk by the request itself, so the check has to follow the reload
+        assert signed_in.get() == [("/mcp", "Bearer A1")]  # a tool call never waits for a renewal it does not need
+        context = signed_in.provider.context
+        expiry = context.token_expiry_time
+
+        if failure == "refused":
+            srv.config.reject_refresh = True
+        elif failure == "outage":
+            srv.config.refresh_failure = (503, None)
+        else:
+            context.oauth_metadata = context.oauth_metadata.model_copy(
+                update={"token_endpoint": type(context.oauth_metadata.token_endpoint)("http://127.0.0.1:1/token")})
+        keepalive()
+        assert context.current_tokens.access_token == "A1" and abs(context.token_expiry_time - expiry) < 5
+        assert keepalive() == signed_in.get() == [("/mcp", "Bearer A1")]  # not tried again at once
+        assert json.loads(path.read_text(encoding="utf-8"))["refresh_token"] == "R1"
+
+        srv.config.reject_refresh, srv.config.refresh_failure = False, None
+        if failure == "unreachable":
+            context.oauth_metadata = context.oauth_metadata.model_copy(
+                update={"token_endpoint": type(context.oauth_metadata.token_endpoint)(f"{srv.issuer}/token")})
+        clock.now, signed_in.skew = expiry - 20, 180  # the wait is shorter than what was left of the token
+        assert keepalive() == [("/token", None), ("/mcp", f"Bearer {srv.config.refreshed_token}")]
