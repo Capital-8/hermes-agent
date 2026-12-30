@@ -1153,7 +1153,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
   const isImage = target.previewKind === 'image'
   const isPdf = target.previewKind === 'pdf'
 
-  const { conflict, editorRef, keepBoth, raiseConflict, savingRef, setConflict, trackMerges } = useDiskConflict({
+  const { conflict, editorRef, forgetMerges, keepBoth, raiseConflict, savingRef, setConflict, trackMerges } = useDiskConflict({
     autoReloadKey, baselineRef, draftRef, editingRef, editorScopeRef, filePath, filePathRef, readText: readTextPreview, sessionId, setSelfReload
   })
 
@@ -1356,6 +1356,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
     editorScopeRef.current = fileEditScopeKey()
     baselineRef.current = text
     draftRef.current = text
+    forgetMerges()
     setDirty(false)
     setEditorKey(key => key + 1)
     setSaving(false)
