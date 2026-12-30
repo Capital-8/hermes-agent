@@ -76,6 +76,12 @@ def test_a_server_that_wants_sign_in_after_its_restart_says_so(monkeypatch) -> N
     assert answer["needs_reauth"] is True and "sign-in" in answer["error"]
 
 
+def test_a_server_that_rejects_our_credentials_after_its_restart_says_so(monkeypatch) -> None:
+    answer, _ = _call_a_closed_port(monkeypatch, lambda restart: restart(require_bearer="new"),
+                                    headers={"Authorization": "Bearer old"}, timeout=6)
+    assert "credentials were rejected" in answer["error"] and "server is running" not in answer["error"]
+
+
 def test_stop_during_the_wait_sends_nothing(monkeypatch) -> None:
     """Stop wins even when the server is back at that same moment."""
     def stop(restart) -> None:

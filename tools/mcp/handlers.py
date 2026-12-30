@@ -352,7 +352,9 @@ def _handle_refused_connect(server_name: str, _exc: BaseException, _retry_call, 
                     if recovered is not None:
                         return recovered
                 raise
-    return _strike(server_name, _NOT_SENT_MSG.format(s=server_name, t=time.monotonic() - started))
+    from tools.mcp.manager import _parked_tool_refusal  # health: allow PLC0415 -- manager imports this module
+    refusal = srv is not None and _parked_tool_refusal(server_name, srv)  # back, but it rejected our credentials
+    return _strike(server_name, refusal or _NOT_SENT_MSG.format(s=server_name, t=time.monotonic() - started))
 
 
 def _handle_stdio_child_exited_and_retry(server_name: str, exc: Exception, retry_call, op_description: str, *,
