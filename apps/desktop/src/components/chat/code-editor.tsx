@@ -9,6 +9,7 @@ import { tryFormatJson } from '@/lib/json-format'
 import { cn } from '@/lib/utils'
 import { useTheme } from '@/themes/context'
 
+import { fileIndentation } from './code-editor-indentation'
 import { keepLineEndings } from './code-editor-line-endings'
 import { githubEditorTheme } from './code-editor-theme'
 
@@ -253,6 +254,7 @@ export function CodeEditor({
         lineEndings.extension,
         drawSelection(),
         indentOnInput(),
+        fileIndentation(filePath, initialValue),
         bracketMatching(),
         keymap.of([
           ...defaultKeymap,
