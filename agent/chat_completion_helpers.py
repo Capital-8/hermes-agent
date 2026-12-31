@@ -2724,23 +2724,11 @@ class _StreamingCall(StreamingWaitMonitor):
         diag = self.clients.diag = self.agent._stream_diag_init()
         return diag
 
-    def _count_chunk(self, diag, chunk, keepalive: bool = False) -> None:
-        """Stamp liveness (a keepalive: transport only, #151280); diagnostics are best-effort."""
-        now = self._stamp(keepalive)
-        self.agent._touch_activity("receiving stream response")
-        with contextlib.suppress(Exception):
-            diag["chunks"] = int(diag.get("chunks", 0)) + 1
-            if diag.get("first_chunk_at") is None:
-                diag["first_chunk_at"] = now
-                api_timing_mark(self.agent, "first_chunk")
-            diag["bytes"] = int(diag.get("bytes", 0)) + _estimate_chunk_bytes(chunk)  # ~3x cheaper than repr()
-            self.agent._note_reasoning_start(chunk)
-
     def _take_chunk(self, diag, chunk, llamacpp: bool) -> bool:
         """Count a real chunk; a llama-server prompt-progress chunk (True) is liveness, no first token."""
         progress = prompt_progress(chunk) if llamacpp else None
         if progress is None:
-            self._count_chunk(diag, chunk, self._chat_keepalive(chunk))
+            self._count_chunk(diag, chunk)
             return False
         self.last_chunk_time["t"] = now = time.time()
         self.prompt_progress["progress"], self.prompt_progress["t"] = progress, now
@@ -2888,7 +2876,7 @@ class _StreamingCall(StreamingWaitMonitor):
             return False
         # Stamp BEFORE Relay processes the chunk so the watchdog can't cancel
         # a live stream mid-interceptor.
-        self._stamp(self._chat_keepalive(chunk))
+        self._stamp(self._is_keepalive(chunk))
         return True
 
     def _writer_still_current(self, label: str) -> bool:
@@ -3302,7 +3290,7 @@ class _StreamingCall(StreamingWaitMonitor):
         try:
             for event in stream:
                 saw_stream_event = True
-                self._count_chunk(_diag, event, getattr(event, "type", None) == "ping")
+                self._count_chunk(_diag, event)
                 if self.agent._interrupt_requested:
                     break
                 event_type = getattr(event, "type", None)

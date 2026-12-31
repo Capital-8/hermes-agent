@@ -21,7 +21,7 @@ from agent.message_sanitization import normalize_finish_reason
 from agent.process_transport import is_local_server
 from agent.proxy_bypass import is_loopback_host
 from agent.sleep_clock import SleepWatch
-from agent.stream_diag import api_timing_owned_start
+from agent.stream_diag import api_timing_mark, api_timing_owned_start
 from agent.stream_max_lifetime import StreamLifetime, StreamLifetimeExceeded, resolve_stream_max_lifetime
 from agent.usage_pricing import has_chat_usage_counts
 from hermes_constants import PARTIAL_STREAM_STUB_ID
@@ -167,6 +167,8 @@ class StreamingWaitMonitor:
         with self._receipt_lock:
             return any(i not in self._booked_attempts for i in self._owned_receipts)
 
+    last_chunk_time: dict[str, float]  # these two are set by the streaming call that mixes this in
+    _stream_attempt_is_active: Any
     _last_wire_ts = 0.0  # last raw bytes on the wire, SSE comment keepalives included (#151280)
 
     def _watch_wire(self, raw_stream) -> None:
@@ -181,9 +183,10 @@ class StreamingWaitMonitor:
         watch_raw_bytes(raw_stream, _note_wire_bytes)
 
     @staticmethod
-    def _chat_keepalive(chunk) -> bool:
-        """Empty ``choices`` / role-only chat chunk: transport liveness, not output."""
-        return not chat_chunk_has_progress(chunk)
+    def _is_keepalive(chunk) -> bool:
+        """Transport liveness, not output: an Anthropic ``ping``, an empty-``choices`` or role-only chat chunk."""
+        kind = getattr(chunk, "type", None)  # Messages events are typed, chat chunks are not
+        return kind == "ping" if isinstance(kind, str) else not chat_chunk_has_progress(chunk)
 
     def _stamp(self, keepalive: bool = False) -> float:
         """Output resets the stale clock; a keepalive (or raw bytes) only proves the transport
@@ -194,6 +197,18 @@ class StreamingWaitMonitor:
         else:
             self.last_chunk_time["t"] = now
         return now
+
+    def _count_chunk(self, diag, chunk) -> None:
+        """Stamp liveness (a keepalive: transport only, #151280); diagnostics are best-effort."""
+        now = self._stamp(self._is_keepalive(chunk))
+        self.agent._touch_activity("receiving stream response")
+        with contextlib.suppress(Exception):
+            diag["chunks"] = int(diag.get("chunks", 0)) + 1
+            if diag.get("first_chunk_at") is None:
+                diag["first_chunk_at"] = now
+                api_timing_mark(self.agent, "first_chunk")
+            diag["bytes"] = int(diag.get("bytes", 0)) + _cch()._estimate_chunk_bytes(chunk)  # ~3x cheaper than repr()
+            self.agent._note_reasoning_start(chunk)
 
     def _stale_limit(self) -> float:
         """Silence allowed since the last real chunk. Bytes still arriving (keepalive comments

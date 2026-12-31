@@ -1532,7 +1532,8 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     def _note_wire_bytes() -> None:
         # Transport liveness only (comments, keepalives): the watchdogs stretch by a bounded
         # factor while it is fresh, never treat it as a parsed event.
-        if _request_is_current():  # a retired worker's bytes must not refresh a newer request
+        # A retired worker's bytes must not refresh a newer request.
+        if watchdog_state is not None and _request_is_current():
             watchdog_state.last_wire_ts = time.time()
 
     def _on_event(event: Any) -> None:  # TTFB/activity touch — once per SSE event.
