@@ -90,6 +90,7 @@ import {
   setWorkspaceCwdOwner,
   setYoloActive
 } from '@/store/session'
+import { noteSnapshotShown } from '@/store/session-catch-up'
 import { $focusedStoredSessionId } from '@/store/session-focus'
 import { isSessionOwnerResolutionError } from '@/store/session-owner-resolution'
 import { endSessionMutation, isSessionRemovalPending } from '@/store/session-removal'
@@ -1363,11 +1364,11 @@ export function useSessionActions({
             const connectionOpIdAtActivateStart = $connectionRequests.get()[cachedRuntimeId]?.opId
 
             try {
-              activated = await requestForSession<SessionResumeResult>('session.activate', {
+              activated = noteSnapshotShown(await requestForSession<SessionResumeResult>('session.activate', {
                 session_id: cachedRuntimeId,
                 cols: 96,
                 omit_messages: true
-              })
+              }))
             } catch (error) {
               // Compatibility for older backends. Modern backends require
               // session.activate here because it rebinds the live session's
@@ -1866,7 +1867,7 @@ export function useSessionActions({
             requestForSession<SessionResumeResult>(
               'session.resume',
               primaryResumeParams(storedSessionId, watchWindow, sessionProfile)
-            ),
+            ).then(noteSnapshotShown),
           { fresh: options?.fresh, requiresMessages: options?.authoritativeSnapshot, scope: sessionOwner }
         )
         const settleWatermark = flightPromise.settleWatermark
